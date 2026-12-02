@@ -1,3 +1,6 @@
+# ==============================================================================
+# WAVE - MULTIMODAL CAMERA-FIRST PRESENTATION CONTROLLER
+# ==============================================================================
 import cv2
 import mediapipe as mp
 import numpy as np
@@ -7,32 +10,25 @@ import csv
 import time
 import math
 import os
+import sys
 import re
+import queue
+import uuid
+import html as html_mod
 import webbrowser
 import ctypes
 import threading
-import subprocess
 import tkinter as tk
-from tkinter import filedialog, messagebox
-from PIL import Image, ImageTk, ImageDraw
+from dataclasses import dataclass, field, asdict
+from pathlib import Path
+from tkinter import filedialog, messagebox, simpledialog
+from PIL import Image, ImageTk, ImageDraw, ImageGrab
 from collections import deque
 from pynput.keyboard import Key, Controller as KeyController
 from pynput.mouse import Controller as MouseController
 
 cv2.setUseOptimized(True)
 torch.set_num_threads(2)
-
-# Prevent Windows from power-throttling or sleeping background camera/AI threads
-if os.name == "nt":
-    try:
-        ES_CONTINUOUS = 0x80000000
-        ES_SYSTEM_REQUIRED = 0x00000001
-        ES_AWAYMODE_REQUIRED = 0x00000040
-        ctypes.windll.kernel32.SetThreadExecutionState(
-            ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED
-        )
-    except Exception:
-        pass
 
 try:
     import pyautogui
@@ -54,18 +50,36 @@ try:
 except ImportError:
     HAS_WHISPER_AI = False
 
-import train_mlp
 
-CONFIG_FILE = "config.json"
-MODEL_FILE = os.path.join("models", "gesture_mlp.pth")
-LIVE_LOG_FILE = os.path.join("results", "live_60s_fps_latency_log.csv")
-VOICE_NOTES_FILE = os.path.join("results", "presentation_voice_notes.txt")
-SHARED_HANDOUT_HTML = os.path.join("results", "WAVE_Shared_Lecture_Notes.html")
-SHARED_HANDOUT_MD = os.path.join("results", "WAVE_Shared_Lecture_Notes.md")
+def get_bundle_dir() -> Path:
+    """Returns bundled resource folder (PyInstaller _MEIPASS or script directory)."""
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        return Path(sys._MEIPASS)
+    return Path(__file__).resolve().parent
+
+
+def get_runtime_dir() -> Path:
+    """Returns writable directory next to executable/script for configs, logs, and sessions."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+BUNDLE_DIR = get_bundle_dir()
+RUNTIME_DIR = get_runtime_dir()
+
+CONFIG_FILE = str(RUNTIME_DIR / "config.json")
+MODEL_FILE = str(BUNDLE_DIR / "models" / "gesture_mlp.pth")
+LIVE_LOG_FILE = str(RUNTIME_DIR / "results" / "live_60s_fps_latency_log.csv")
+VOICE_NOTES_FILE = str(RUNTIME_DIR / "results" / "presentation_voice_notes.txt")
+SHARED_HANDOUT_HTML = str(RUNTIME_DIR / "results" / "WAVE_Shared_Lecture_Notes.html")
+SHARED_HANDOUT_MD = str(RUNTIME_DIR / "results" / "WAVE_Shared_Lecture_Notes.md")
+SNAPSHOT_DIR = str(RUNTIME_DIR / "results" / "slide_snapshots")
+SESSIONS_DIR = str(RUNTIME_DIR / "results" / "sessions")
 
 
 # ==============================================================================
-# 0. HIGH-SPEED THREADED WEBCAM STREAM
+# 0. HIGH-SPEED THREADED WEBCAM STREAM (CAMERA CAPTURE SECTION)
 # ==============================================================================
 class ThreadedCameraStream:
     def __init__(self, src=0, width=640, height=480, start_enabled=True):
@@ -193,7 +207,7 @@ class ThreadedCameraStream:
 
 
 # ==============================================================================
-# 0B. DEDICATED ASYNC MEDIAPIPE HAND TRACKER
+# 0B. DEDICATED ASYNC MEDIAPIPE HAND TRACKER (LANDMARK EXTRACTION SECTION)
 # ==============================================================================
 class AsyncMediaPipeTracker:
     def __init__(self, cam_stream, config_getter):
@@ -255,9 +269,8 @@ class AsyncMediaPipeTracker:
                 self.hands = self._create_hands(comp, conf)
 
             t0 = cv2.getTickCount()
-            small = cv2.resize(frame, (384, 288), interpolation=cv2.INTER_LINEAR)
-            
-            # CLAHE optimization here is okay for small frame, but keeping it optional
+            target_sz = (640, 480) if comp >= 1 else (512, 384)
+            small = cv2.resize(frame, target_sz, interpolation=cv2.INTER_LINEAR)
             if cfg.get("low_light_clahe", False):
                 small = self._apply_clahe(small)
             rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
@@ -273,11 +286,16 @@ class AsyncMediaPipeTracker:
             with self.lock:
                 self.latest_infer_ms = 0.80 * self.latest_infer_ms + 0.20 * infer_ms
                 if results and results.multi_hand_landmarks:
-                    self.latest_landmarks = results.multi_hand_landmarks[0]
-                    if results.multi_handedness:
-                        self.latest_hand_score = float(results.multi_handedness[0].classification[0].score)
+                    score = (
+                        float(results.multi_handedness[0].classification[0].score)
+                        if results.multi_handedness else 0.90
+                    )
+                    if score >= 0.72:
+                        self.latest_landmarks = results.multi_hand_landmarks[0]
+                        self.latest_hand_score = score
                     else:
-                        self.latest_hand_score = 0.94
+                        self.latest_landmarks = None
+                        self.latest_hand_score = 0.0
                 else:
                     self.latest_landmarks = None
                     self.latest_hand_score = 0.0
@@ -295,7 +313,7 @@ class AsyncMediaPipeTracker:
 
 
 # ==============================================================================
-# 0C. ZERO-LAG PRESENTATION DETECTOR (POWERPOINT COM + WINDOW TITLE SCANNER)
+# 0C. PRESENTATION WINDOW, SLIDE, PICTURE CAPTURE & FIFO BOOKMARK QUEUE
 # ==============================================================================
 class SlideContextTracker:
     PRESENTATION_KEYWORDS = (
@@ -312,18 +330,30 @@ class SlideContextTracker:
         self.current_slide = 1
         self.deck_title = "WAVE Presentation"
         self.slide_title = "Slide 1"
-        self._last_probe_time = 0.0
-        self._is_probing = False
+        # Unique FIFO queue of bookmarked slides: e.g., pin 1, 10, 20 -> return pops 1, then 10, then 20
+        self.bookmark_queue: deque[int] = deque()
+
+    def enqueue_bookmark_slide(self, slide_num: int | None = None) -> int:
+        target = max(1, int(slide_num if slide_num is not None else self.current_slide))
+        if target not in self.bookmark_queue:
+            self.bookmark_queue.append(target)
+        return target
+
+    def pop_next_bookmark_slide(self) -> int | None:
+        if not self.bookmark_queue:
+            return None
+        return self.bookmark_queue.popleft()
+
+    def peek_next_bookmark_slide(self) -> int | None:
+        return self.bookmark_queue[0] if self.bookmark_queue else None
 
     def advance_slide(self, delta=1):
         self.current_slide = max(1, self.current_slide + int(delta))
         self.slide_title = f"Slide {self.current_slide}"
-        self._trigger_async_ppt_probe(force=True)
 
     def set_slide(self, slide_num):
         self.current_slide = max(1, int(slide_num))
         self.slide_title = f"Slide {self.current_slide}"
-        self._trigger_async_ppt_probe(force=True)
 
     @classmethod
     def find_open_presentation_window(cls):
@@ -358,6 +388,52 @@ class SlideContextTracker:
                 return hwnd, t
         return None, ""
 
+    @classmethod
+    def get_presentation_window_rect(cls):
+        if os.name != "nt":
+            return None
+        try:
+            hwnd, _ = cls.find_open_presentation_window()
+            if not hwnd:
+                return None
+
+            class RECT(ctypes.Structure):
+                _fields_ = [
+                    ("left", ctypes.c_long),
+                    ("top", ctypes.c_long),
+                    ("right", ctypes.c_long),
+                    ("bottom", ctypes.c_long),
+                ]
+
+            rect = RECT()
+            if ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                w = rect.right - rect.left
+                h = rect.bottom - rect.top
+                if w >= 120 and h >= 90:
+                    return [int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)]
+        except Exception:
+            pass
+        return None
+
+    @classmethod
+    def capture_current_slide_picture(cls, slide_num: int, label: str = "SLIDE") -> str | None:
+        """Captures the presentation window (or full screen fallback) as a PNG image for the slide."""
+        try:
+            os.makedirs(SNAPSHOT_DIR, exist_ok=True)
+            stamp_file = time.strftime("%Y%m%d_%H%M%S")
+            safe_lbl = re.sub(r"[^A-Za-z0-9_-]+", "_", (label or "SLIDE").upper())
+            filepath = os.path.join(SNAPSHOT_DIR, f"slide_{int(slide_num)}_{safe_lbl}_{stamp_file}.png")
+            rect = cls.get_presentation_window_rect()
+            if rect:
+                grabbed = ImageGrab.grab(bbox=tuple(rect))
+            else:
+                grabbed = ImageGrab.grab()
+            grabbed.save(filepath, "PNG")
+            return filepath
+        except Exception as e:
+            print(f"[WARN] Slide picture capture skipped: {e}")
+            return None
+
     def get_live_slide_info(self, active_window_title=""):
         _, pres_win = self.find_open_presentation_window()
         if not pres_win and active_window_title:
@@ -374,56 +450,306 @@ class SlideContextTracker:
             if cleaned:
                 self.deck_title = cleaned
 
-        if pres_win and any(k in pres_win.lower() for k in ("powerpoint", ".pptx", ".ppt")):
-            now = time.time()
-            if (now - self._last_probe_time) > 2.5 and not self._is_probing:
-                self._last_probe_time = now
-                self._trigger_async_ppt_probe(force=False)
-
         return self.current_slide, self.deck_title, self.slide_title
 
-    def _trigger_async_ppt_probe(self, force=False):
-        if self._is_probing and not force:
-            return
-        threading.Thread(target=self._probe_ppt_com_worker, daemon=True).start()
 
-    def _probe_ppt_com_worker(self):
-        if os.name != "nt":
+# ==============================================================================
+# 0D. TRACEABLE SLIDE SESSION LOG, STARRED SLIDES & Q&A PARKING LOT SECTION
+# ==============================================================================
+@dataclass
+class SpokenSlideSegment:
+    segment_id: str
+    slide_number: int
+    timestamp: str
+    raw_text: str
+    clean_text: str
+
+
+@dataclass
+class ParkedQAItem:
+    qa_id: str
+    slide_number: int
+    timestamp: str
+    question_text: str
+
+
+@dataclass
+class SlideTraceEntry:
+    slide_number: int
+    starred: bool = False
+    starred_at: str = ""
+    segments: list[SpokenSlideSegment] = field(default_factory=list)
+    snapshots: list[dict] = field(default_factory=list)
+    qa_items: list[ParkedQAItem] = field(default_factory=list)
+
+
+class TraceableSlideKnowledgeBase:
+    """Thread-safe, local-first store tracing spoken lines per slide,
+    starred slides, slide-linked Q&A parking lot items, and slide/ink images."""
+
+    FILLER_PATTERN = re.compile(
+        r"\b(um+|uh+|er+|ah+|like|you know|basically|sort of|kind of|so yeah|okay so)\b",
+        flags=re.IGNORECASE,
+    )
+
+    def __init__(self, session_root: str = SESSIONS_DIR, deck_title: str = "WAVE Presentation"):
+        self.lock = threading.Lock()
+        self.session_id = f"{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+        self.deck_title = deck_title
+        self.session_dir = Path(session_root) / self.session_id
+        self.session_dir.mkdir(parents=True, exist_ok=True)
+        self.json_path = self.session_dir / "traceable_slide_notes.json"
+        self.slides: dict[int, SlideTraceEntry] = {}
+
+    def set_deck_title(self, title: str):
+        clean = (title or "").strip()
+        if not clean:
             return
-        self._is_probing = True
+        with self.lock:
+            self.deck_title = clean
+            self._persist_unlocked()
+
+    @classmethod
+    def clean_speech_text(cls, raw_text: str) -> str:
+        if not raw_text:
+            return ""
+        txt = cls.FILLER_PATTERN.sub(" ", str(raw_text))
+        txt = re.sub(r"\s+([,.!?])", r"\1", txt)
+        txt = re.sub(r"\s+", " ", txt).strip(" ,")
+        if not txt:
+            return ""
+        txt = txt[0].upper() + txt[1:]
+        if txt[-1] not in ".!?":
+            txt += "."
+        return txt
+
+    def _get_or_create_slide_unlocked(self, slide_number: int) -> SlideTraceEntry:
+        s_num = max(1, int(slide_number))
+        if s_num not in self.slides:
+            self.slides[s_num] = SlideTraceEntry(slide_number=s_num)
+        return self.slides[s_num]
+
+    def record_spoken_segment(self, slide_number: int, raw_text: str, timestamp: str | None = None) -> SpokenSlideSegment | None:
+        cleaned = self.clean_speech_text(raw_text)
+        if not cleaned:
+            return None
+        with self.lock:
+            entry = self._get_or_create_slide_unlocked(slide_number)
+            seg = SpokenSlideSegment(
+                segment_id=f"seg_{uuid.uuid4().hex[:8]}",
+                slide_number=entry.slide_number,
+                timestamp=timestamp or time.strftime("%H:%M:%S"),
+                raw_text=str(raw_text).strip(),
+                clean_text=cleaned,
+            )
+            entry.segments.append(seg)
+            self._persist_unlocked()
+            return seg
+
+    def record_parked_qa(self, slide_number: int, question_text: str, timestamp: str | None = None) -> ParkedQAItem | None:
+        cleaned = self.clean_speech_text(question_text)
+        if not cleaned:
+            return None
+        with self.lock:
+            entry = self._get_or_create_slide_unlocked(slide_number)
+            qa = ParkedQAItem(
+                qa_id=f"qa_{uuid.uuid4().hex[:8]}",
+                slide_number=entry.slide_number,
+                timestamp=timestamp or time.strftime("%H:%M:%S"),
+                question_text=cleaned,
+            )
+            entry.qa_items.append(qa)
+            self._persist_unlocked()
+            return qa
+
+    def record_slide_snapshot(self, slide_number: int, snapshot_path: str, caption: str = "", bbox: list[int] | None = None, timestamp: str | None = None):
+        if not snapshot_path:
+            return
+        ts_val = timestamp or time.strftime("%H:%M:%S")
+        with self.lock:
+            entry = self._get_or_create_slide_unlocked(slide_number)
+            snap_rec = {
+                "id": f"snap_{uuid.uuid4().hex[:8]}",
+                "slide_number": entry.slide_number,
+                "timestamp": ts_val,
+                "caption": caption.strip() or f"Slide image ({Path(snapshot_path).name})",
+                "path": str(Path(snapshot_path).resolve()),
+                "bbox": bbox,
+            }
+            entry.snapshots.append(snap_rec)
+            self._persist_unlocked()
+
+    def toggle_slide_star(self, slide_number: int) -> SlideTraceEntry:
+        with self.lock:
+            entry = self._get_or_create_slide_unlocked(slide_number)
+            entry.starred = not entry.starred
+            entry.starred_at = time.strftime("%H:%M:%S") if entry.starred else ""
+            self._persist_unlocked()
+            return SlideTraceEntry(
+                slide_number=entry.slide_number,
+                starred=entry.starred,
+                starred_at=entry.starred_at,
+                segments=list(entry.segments),
+                snapshots=list(entry.snapshots),
+                qa_items=list(entry.qa_items),
+            )
+
+    def get_slide_entry(self, slide_number: int) -> SlideTraceEntry:
+        with self.lock:
+            s_num = max(1, int(slide_number))
+            entry = self.slides.get(s_num)
+            if entry is None:
+                return SlideTraceEntry(slide_number=s_num)
+            return SlideTraceEntry(
+                slide_number=entry.slide_number,
+                starred=entry.starred,
+                starred_at=entry.starred_at,
+                segments=list(entry.segments),
+                snapshots=list(entry.snapshots),
+                qa_items=list(entry.qa_items),
+            )
+
+    def get_all_slides_sorted(self) -> list[SlideTraceEntry]:
+        with self.lock:
+            return [
+                SlideTraceEntry(
+                    slide_number=v.slide_number,
+                    starred=v.starred,
+                    starred_at=v.starred_at,
+                    segments=list(v.segments),
+                    snapshots=list(v.snapshots),
+                    qa_items=list(v.qa_items),
+                )
+                for _, v in sorted(self.slides.items())
+            ]
+
+    def get_starred_slides(self) -> list[SlideTraceEntry]:
+        return [s for s in self.get_all_slides_sorted() if s.starred]
+
+    def get_all_parked_qa(self) -> list[ParkedQAItem]:
+        with self.lock:
+            items: list[ParkedQAItem] = []
+            for _, v in sorted(self.slides.items()):
+                items.extend(v.qa_items)
+            items.sort(key=lambda q: (q.timestamp, q.qa_id))
+            return items
+
+    @staticmethod
+    def get_chronological_items_for_slide(rec: SlideTraceEntry) -> list[dict]:
+        """Merges spoken segments, parked Q&A items, and slide/ink images in chronological HH:MM:SS order."""
+        events: list[dict] = []
+        for idx, seg in enumerate(rec.segments):
+            events.append({
+                "kind": "speech",
+                "timestamp": seg.timestamp or "00:00:00",
+                "order": idx,
+                "text": seg.clean_text,
+            })
+        base_q = len(rec.segments)
+        for idx, q in enumerate(rec.qa_items):
+            events.append({
+                "kind": "qa",
+                "timestamp": q.timestamp or "00:00:00",
+                "order": base_q + idx,
+                "text": q.question_text,
+            })
+        base_s = base_q + len(rec.qa_items)
+        for idx, sp in enumerate(rec.snapshots):
+            events.append({
+                "kind": "snapshot",
+                "timestamp": sp.get("timestamp") or "00:00:00",
+                "order": base_s + idx,
+                "caption": sp.get("caption", ""),
+                "path": sp.get("path", ""),
+            })
+        events.sort(key=lambda e: (e["timestamp"], e["order"]))
+        return events
+
+    def has_any_content(self) -> bool:
+        with self.lock:
+            for v in self.slides.values():
+                if v.segments or v.snapshots or v.qa_items or v.starred:
+                    return True
+            return False
+
+    def clear_all_slides(self):
+        with self.lock:
+            self.slides.clear()
+            self._persist_unlocked()
+
+    def _persist_unlocked(self):
         try:
-            ps_ppt = (
-                "try { "
-                "$ppt = [Runtime.InteropServices.Marshal]::GetActiveObject('PowerPoint.Application'); "
-                "if ($ppt) { "
-                "  $num = 1; $t = ''; "
-                "  if ($ppt.SlideShowWindows.Count -gt 0) { "
-                "    $s = $ppt.SlideShowWindows.Item(1).View.Slide; "
-                "    $num = $s.SlideIndex; "
-                "    if ($s.Shapes.HasTitle) { $t = $s.Shapes.Title.TextFrame.TextRange.Text } "
-                "  } elseif ($ppt.ActiveWindow -and $ppt.ActiveWindow.View -and $ppt.ActiveWindow.View.Slide) { "
-                "    $s = $ppt.ActiveWindow.View.Slide; "
-                "    $num = $s.SlideIndex; "
-                "    if ($s.Shapes.HasTitle) { $t = $s.Shapes.Title.TextFrame.TextRange.Text } "
-                "  } "
-                "  Write-Output \"$num|||$t\" "
-                "} } catch {}"
-            )
-            proc = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_ppt],
-                capture_output=True, text=True, timeout=2.0, creationflags=0x08000000
-            )
-            out = (proc.stdout or "").strip()
-            if "|||" in out:
-                num_s, title_s = out.split("|||", 1)
-                if num_s.strip().isdigit():
-                    self.current_slide = int(num_s.strip())
-                title_clean = title_s.replace("\r", " ").replace("\n", " ").strip()
-                self.slide_title = title_clean if title_clean else f"Slide {self.current_slide}"
-        except Exception:
-            pass
-        finally:
-            self._is_probing = False
+            temp_path = self.json_path.with_suffix(".tmp")
+            payload = {
+                "session_id": self.session_id,
+                "deck_title": self.deck_title,
+                "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "slides": {
+                    str(k): {
+                        "slide_number": v.slide_number,
+                        "starred": v.starred,
+                        "starred_at": v.starred_at,
+                        "segments": [asdict(s) for s in v.segments],
+                        "snapshots": v.snapshots,
+                        "qa_items": [asdict(q) for q in v.qa_items],
+                    }
+                    for k, v in sorted(self.slides.items())
+                },
+            }
+            temp_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+            os.replace(temp_path, self.json_path)
+        except Exception as e:
+            print(f"[WARN] Session save skipped: {e}")
+
+    def build_traceable_review_markdown(self, starred_only: bool = False) -> str:
+        with self.lock:
+            deck = self.deck_title
+            sess = self.session_id
+            entries = [v for _, v in sorted(self.slides.items())]
+            parked_all = sorted([q for v in entries for q in v.qa_items], key=lambda q: q.timestamp)
+
+        lines = [
+            f"# {deck} — Presentation Session Log",
+            f"**Session:** `{sess}`",
+            "",
+        ]
+
+        if parked_all:
+            lines.append("## 📌 Q&A Parking Lot (Chronological)")
+            for q in parked_all:
+                lines.append(f"- `[{q.timestamp}]` **Slide {q.slide_number}**: {q.question_text}")
+            lines.append("")
+
+        for rec in entries:
+            if starred_only and not rec.starred:
+                continue
+
+            if rec.starred:
+                star_meta = f" at `{rec.starred_at}`" if rec.starred_at else ""
+                lines.append(f"## Slide {rec.slide_number} — ⭐ Starred (Important){star_meta}")
+                if rec.segments:
+                    lines.append("### ⭐ What You Talked About on This Starred Slide")
+                    for s in rec.segments:
+                        lines.append(f"- `[{s.timestamp}]` **{s.clean_text}**")
+            else:
+                lines.append(f"## Slide {rec.slide_number}")
+
+            timeline = self.get_chronological_items_for_slide(rec)
+            if timeline:
+                for ev in timeline:
+                    if ev["kind"] == "speech":
+                        lines.append(f"- `[{ev['timestamp']}]` {ev['text']}")
+                    elif ev["kind"] == "qa":
+                        lines.append(f"- `[{ev['timestamp']}]` **📌 PARKED Q&A:** {ev['text']}")
+                    elif ev["kind"] == "snapshot":
+                        lines.append(
+                            f"- `[{ev['timestamp']}]` **📸 Image:** {ev['caption']} (`{Path(ev['path']).name}`)"
+                        )
+            else:
+                lines.append("- No items recorded on this slide.")
+            lines.append("")
+
+        return "\n".join(lines).strip()
 
 
 # ==============================================================================
@@ -472,40 +798,9 @@ class HoverTooltip:
 
 
 # ==============================================================================
-# 1B. CONTEXT-AWARE AI SPEECH ENHANCER, VOICE SLIDE JUMP & TAG DETECTOR
+# 1B. SPEECH COMMANDS: TOGGLE 'FOCUS', ZOOM %, BOOKMARK/RETURN & Q&A PARK
 # ==============================================================================
 class PredictiveContextSpeechEngine:
-    NEXT_WORD_MAP = {
-        "hello": ["everyone", "class", "lecturer", "today", "welcome"],
-        "good": ["morning", "afternoon", "evening", "point", "question"],
-        "today": ["we", "I", "will", "present", "discuss"],
-        "this": ["slide", "project", "system", "module", "shows"],
-        "next": ["slide", "section", "feature", "step", "page"],
-        "gesture": ["recognition", "control", "system", "engine", "mapping"],
-        "hand": ["landmarks", "tracking", "gesture", "detection", "skeleton"],
-        "mediapipe": ["hands", "landmarks", "model", "framework", "pipeline"],
-        "important": ["for", "note", "point", "exam", "test"],
-        "remember": ["this", "to", "that", "for"],
-        "final": ["exam", "report", "presentation", "demo"],
-        "slide": ["number", "deck", "navigation", "shows", "explains"],
-    }
-
-    DEFAULT_SUGGESTIONS = ["Important", "Remember", "Slide", "Gesture", "Exam"]
-
-    TAG_PRIORITY = [
-        ("exam", "🎓 EXAM"),
-        ("important", "⭐ IMPORTANT"),
-        ("remember", "🧠 REMEMBER"),
-        ("gesture", "✋ GESTURE"),
-        ("slide", "📑 SLIDE"),
-    ]
-
-    IMPORTANT_KEYWORDS = {
-        "important", "exam", "test", "remember", "deadline", "key", "critical",
-        "must", "note", "summary", "conclusion", "takeaway", "formula", "question",
-        "gesture", "slide"
-    }
-
     PHRASE_REPLACEMENTS = [
         (r"\bmedia\s*pipe\b", "MediaPipe"),
         (r"\bopen\s*c\s*v\b", "OpenCV"),
@@ -516,16 +811,13 @@ class PredictiveContextSpeechEngine:
         (r"\bm\s*l\s*p\b", "MLP"),
         (r"\bf\s*p\s*s\b", "FPS"),
         (r"\bc\s*l\s*a\s*h\s*e\b", "CLAHE"),
-        (r"\bkey\s*binds\b", "keybinds"),
-        (r"\bmulti\s*layer\s*perceptron\b", "Multi-Layer Perceptron"),
-        (r"\bwave\s+presentation\b", "WAVE presentation"),
-        (r"\bz[-\s]*deaf\b", "Z-depth"),
-        (r"\bz[-\s]*death\b", "Z-depth"),
-        (r"\bin\s+both\s+fps\b", "improve FPS"),
-        (r"\bweb\s+counts\b", "webcams"),
-        (r"\bwindow\s+pane\b", "windowpane"),
-        (r"\bstreet\s+lights\b", "streetlights"),
-        (r"\bfliggered\b", "flickered"),
+        (r"\bbookmarks?\s+slide\b", "bookmark slide"),
+        (r"\breturn\s+(?:the\s+)?slide\b", "return slide"),
+        (r"\bsafe\s+question\b", "save question"),
+        (r"\bassume\s+(\d{2,3})\b", r"zoom \1"),
+        # Common speech-to-text mishearings
+        (r"\b(?:stars?\s*light|starla|star\s+the)\s+slide\b", "star slide"),
+        (r"\bbuddhist\s+(?:slide|slice|slight)\b", "go to slide"),
     ]
 
     WORD_NUMBERS = {
@@ -537,12 +829,25 @@ class PredictiveContextSpeechEngine:
     }
 
     @classmethod
-    def extract_slide_jump_command(cls, text):
-        low = re.sub(r"[^\w\s]", "", text.lower()).strip()
+    def normalize_raw_transcript(cls, raw_text: str) -> str:
+        text = str(raw_text or "").strip()
+        for pattern, replacement in cls.PHRASE_REPLACEMENTS:
+            text = re.sub(pattern, replacement, text, flags=re.IGNORECASE)
+        return re.sub(r"\s+", " ", text).strip()
+
+    @classmethod
+    def extract_sync_current_slide_command(cls, text: str) -> int | None:
+        """Syncs WAVE's current_slide WITHOUT sending keystrokes (e.g., 'this is slide 1', 'on slide 5', 'slide 3')."""
+        low = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(text).lower()).strip()
         words = low.split()
-        if len(words) > 8:
+        if not words or len(words) > 6:
             return None
-        m = re.search(r"\b(?:(?:go|got|jump|skip|move|switch|open|show)\s+(?:to\s+)?)?slide\s+(\w+)\b", low)
+        m = re.fullmatch(
+            r"(?:this\s+is|we\s+are\s+on|i\s+am\s+on|on|current|set\s+slide|mark\s+current)\s+(?:slide|slice|slight)\s+(\w+)",
+            low
+        )
+        if not m and len(words) == 2 and words[0] in {"slide", "slice", "slight"}:
+            m = re.fullmatch(r"(?:slide|slice|slight)\s+(\w+)", low)
         if m:
             tok = m.group(1)
             if tok.isdigit():
@@ -552,41 +857,115 @@ class PredictiveContextSpeechEngine:
         return None
 
     @classmethod
-    def detect_importance(cls, text):
-        words = set(re.findall(r"\w+", text.lower()))
-        for kw, badge in cls.TAG_PRIORITY:
-            if kw in words:
-                return True, badge
-        if words.intersection(cls.IMPORTANT_KEYWORDS):
-            return True, "⭐ IMPORTANT"
-        if "?" in text or text.lower().startswith(("what ", "why ", "how ", "when ", "who ", "can ")):
-            return True, "❓ Q&A / KEY POINT"
-        return False, "📝 NOTE"
+    def is_exact_focus_word(cls, text: str) -> bool:
+        cleaned = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(text).lower()).strip()
+        words = cleaned.split()
+        if not words or len(words) > 2:
+            return False
+        return all(w == "focus" for w in words)
 
     @classmethod
-    def get_next_word_predictions(cls, last_word):
-        if not last_word:
-            return cls.DEFAULT_SUGGESTIONS[:5]
-        lw = re.sub(r"[^a-z]", "", last_word.lower())
-        preds = cls.NEXT_WORD_MAP.get(lw, [])
-        if preds:
-            return [w.capitalize() if idx == 0 else w for idx, w in enumerate(preds[:5])]
-        return cls.DEFAULT_SUGGESTIONS[:5]
+    def extract_show_questions_command(cls, text: str) -> bool:
+        cleaned = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(text).lower()).strip()
+        words = cleaned.split()
+        if not words or len(words) > 4:
+            return False
+        return cleaned in {
+            "show questions", "show saved questions", "open questions",
+            "view questions", "open log", "show log"
+        }
+
+    @classmethod
+    def extract_zoom_percent_command(cls, text: str) -> int | None:
+        cleaned = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(text).lower()).strip()
+        m = re.match(r"^(?:zoom|assume)\s+(?:to\s+)?(\d{2,3})(?:\s*percent)?$", cleaned)
+        if m:
+            return int(np.clip(int(m.group(1)), 50, 300))
+        return None
+
+    @classmethod
+    def extract_zoom_mode_command(cls, text: str) -> str | None:
+        cleaned = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(text).lower()).strip()
+        words = cleaned.split()
+        if not words or len(words) > 3:
+            return None
+        if cleaned in {"unlock zoom", "zoom unlock", "enable zoom"}:
+            return "unlock"
+        if cleaned in {"lock zoom", "zoom lock", "disable zoom"}:
+            return "lock"
+        return None
+
+    @classmethod
+    def extract_bookmark_command(cls, text: str) -> str | None:
+        cleaned = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(text).lower()).strip()
+        words = cleaned.split()
+        if not words or len(words) > 4:
+            return None
+        if cleaned in {"bookmark slide", "bookmarks slide", "pin slide", "save slide spot"}:
+            return "pin"
+        if cleaned in {"return slide", "return the slide", "back to bookmark", "back to pinned slide"}:
+            return "return"
+        return None
+
+    @classmethod
+    def extract_slide_jump_command(cls, text):
+        low = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(text).lower()).strip()
+        words = low.split()
+        if not words or len(words) > 6:
+            return None
+        low_dedup = re.sub(r"\b((?:jump|go|got|skip|move|switch|show)\s+(?:to\s+)?(?:slide|slice|slight)\s+\w+)\s+\1\b", r"\1", low)
+        m = re.fullmatch(r"(?:jump|go|got|skip|move|switch|show)\s+(?:to\s+)?(?:slide|slice|slight)\s+(\w+)", low_dedup)
+        if m:
+            tok = m.group(1)
+            if tok.isdigit():
+                return int(tok)
+            if tok in cls.WORD_NUMBERS:
+                return cls.WORD_NUMBERS[tok]
+        return None
+
+    @classmethod
+    def extract_star_slide_command(cls, text):
+        low = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(text).lower()).strip()
+        words = low.split()
+        if not words or len(words) > 4:
+            return None
+        if low in {
+            "star slide", "star this slide", "star it", "star here",
+            "mark slide", "mark this slide", "highlight slide", "highlight this slide"
+        }:
+            return "STAR"
+        return None
+
+    @classmethod
+    def extract_park_qa_command(cls, text):
+        raw = cls.normalize_raw_transcript(text)
+        if not raw:
+            return None
+        m = re.match(
+            r"^(?:save|safe)\s+(?:a\s+|this\s+)?question[:,\-\s]+(.+)$",
+            raw,
+            flags=re.IGNORECASE,
+        )
+        if not m:
+            m = re.match(
+                r"^(?:park\s+(?:this\s+)?(?:question|q\s*and\s*a|qa|follow\s*up)|question\s+for\s+later)[:,\-\s]+(.+)$",
+                raw,
+                flags=re.IGNORECASE,
+            )
+        if m and m.group(1).strip():
+            return m.group(1).strip()
+        return None
 
     @classmethod
     def polish_sentence(cls, raw_text):
-        if not raw_text:
+        text = cls.normalize_raw_transcript(raw_text)
+        if not text:
             return "", ""
-        text = raw_text.strip()
-        for pattern, replacement in cls.PHRASE_REPLACEMENTS:
-            text = re.sub(pattern, replacement, text, flags=re.IGNORECASE)
-        text = re.sub(r"\s+", " ", text).strip()
         words = re.findall(r"\w+", text.lower())
         last_w = words[-1] if words else ""
-        if text:
-            text = text[0].upper() + text[1:]
-            if text[-1] not in ".!?":
-                text += "."
+        text = text[0].upper() + text[1:]
+        if text[-1] not in ".!?":
+            text += "."
         return text, last_w
 
     @classmethod
@@ -600,10 +979,109 @@ class PredictiveContextSpeechEngine:
             raw_text = google_response.strip()
         return cls.polish_sentence(raw_text)
 
+# ==============================================================================
+# 1C. AIR-DRAW OVERLAY + MOVABLE BORDERLESS SPOTLIGHT + UNDO + SNAPSHOTS
+# ==============================================================================
+class SpotlightFocusOverlay:
+    """Click-through soft spotlight dim around drawn ink center, movable via mouse/drag."""
 
-# ==============================================================================
-# 1C. CATMULL-ROM SPLINE HIGH-SPEED AIR-DRAW OVERLAY
-# ==============================================================================
+    TRANSPARENT_KEY = "#010101"
+    DIM_BG = "#0F172A"
+
+    def __init__(self, root, radius=210):
+        self.root = root
+        self.screen_w = root.winfo_screenwidth()
+        self.screen_h = root.winfo_screenheight()
+        self.radius = max(90, int(radius))
+        self.enabled = False
+        self._active_center: tuple[int, int] | None = None
+
+        self.win = tk.Toplevel(root)
+        self.win.overrideredirect(True)
+        self.win.geometry(f"{self.screen_w}x{self.screen_h}+0+0")
+        self.win.attributes("-topmost", True)
+        self.win.configure(bg=self.TRANSPARENT_KEY)
+
+        if os.name == "nt":
+            try:
+                self.win.attributes("-alpha", 0.34)
+                self.win.attributes("-transparentcolor", self.TRANSPARENT_KEY)
+            except Exception:
+                pass
+            self._make_click_through()
+
+        self.canvas = tk.Canvas(
+            self.win, width=self.screen_w, height=self.screen_h,
+            bg=self.TRANSPARENT_KEY, highlightthickness=0, bd=0
+        )
+        self.canvas.pack(fill="both", expand=True)
+        self.win.withdraw()
+
+    def _make_click_through(self):
+        try:
+            self.win.update_idletasks()
+            hwnd = ctypes.windll.user32.GetParent(self.win.winfo_id())
+            if not hwnd:
+                hwnd = self.win.winfo_id()
+            GWL_EXSTYLE = -20
+            WS_EX_LAYERED = 0x00080000
+            WS_EX_TRANSPARENT = 0x00000020
+            style = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            ctypes.windll.user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED | WS_EX_TRANSPARENT)
+        except Exception:
+            pass
+
+    def set_enabled(self, flag: bool, center_override: tuple[int, int] | None = None):
+        self.enabled = bool(flag)
+        if not self.enabled:
+            self._active_center = None
+            self.canvas.delete("all")
+            self.win.withdraw()
+        else:
+            cx, cy = center_override or self._active_center or (self.screen_w // 2, self.screen_h // 2)
+            self.update_spotlight(cx, cy)
+
+    def move_to_screen_pos(self, sx: int, sy: int):
+        if self.enabled:
+            self.update_spotlight(sx, sy)
+
+    def update_spotlight(self, sx: int, sy: int):
+        if not self.enabled:
+            return
+        cx = int(np.clip(sx, 0, self.screen_w))
+        cy = int(np.clip(sy, 0, self.screen_h))
+        self._active_center = (cx, cy)
+        r = self.radius
+
+        if not self.win.winfo_ismapped():
+            self.win.deiconify()
+        self.win.lift()
+        self.win.attributes("-topmost", True)
+
+        self.canvas.delete("all")
+        top_y = max(0, cy - r)
+        bot_y = min(self.screen_h, cy + r)
+        left_x = max(0, cx - r)
+        right_x = min(self.screen_w, cx + r)
+
+        if top_y > 0:
+            self.canvas.create_rectangle(0, 0, self.screen_w, top_y, fill=self.DIM_BG, outline="")
+        if bot_y < self.screen_h:
+            self.canvas.create_rectangle(0, bot_y, self.screen_w, self.screen_h, fill=self.DIM_BG, outline="")
+        if left_x > 0:
+            self.canvas.create_rectangle(0, top_y, left_x, bot_y, fill=self.DIM_BG, outline="")
+        if right_x < self.screen_w:
+            self.canvas.create_rectangle(right_x, top_y, self.screen_w, bot_y, fill=self.DIM_BG, outline="")
+
+    def hide_temporarily(self):
+        if self.win.winfo_ismapped():
+            self.win.withdraw()
+
+    def restore_if_enabled(self):
+        if self.enabled and self._active_center is not None:
+            self.update_spotlight(self._active_center[0], self._active_center[1])
+
+
 class AirCanvasOverlay:
     TRANSPARENT_KEY = "#010101"
 
@@ -629,13 +1107,17 @@ class AirCanvasOverlay:
         self.canvas.pack(fill="both", expand=True)
 
         self.ctrl_pts = deque(maxlen=4)
+        self.strokes = []
+        self.current_stroke = []
+        self.stroke_points = []
         self.cursor_id = None
         self.has_ink = False
         self.is_visible = False
         self.is_drawing_active = False
         self.missed_draw_frames = 0
-        self.MAX_GRACE_FRAMES = 18
+        self.MAX_GRACE_FRAMES = 14
         self.win.withdraw()
+        os.makedirs(SNAPSHOT_DIR, exist_ok=True)
 
     def _make_click_through(self):
         try:
@@ -700,6 +1182,56 @@ class AirCanvasOverlay:
             pts.extend([x, y])
         return pts
 
+    def _finish_current_stroke(self):
+        if self.current_stroke:
+            self.strokes.append(self.current_stroke)
+            self.current_stroke = []
+
+    def get_ink_bbox(self, pad=24):
+        if not self.stroke_points:
+            return None
+        xs = [p[0] for p in self.stroke_points]
+        ys = [p[1] for p in self.stroke_points]
+        x0 = max(0, min(xs) - pad)
+        y0 = max(0, min(ys) - pad)
+        x1 = min(self.screen_w, max(xs) + pad)
+        y1 = min(self.screen_h, max(ys) + pad)
+        if (x1 - x0) < 16 or (y1 - y0) < 16:
+            return None
+        return [int(x0), int(y0), int(x1), int(y1)]
+
+    def get_ink_center(self) -> tuple[int, int] | None:
+        if not self.stroke_points:
+            return None
+        xs = [p[0] for p in self.stroke_points]
+        ys = [p[1] for p in self.stroke_points]
+        return (int(sum(xs) / len(xs)), int(sum(ys) / len(ys)))
+
+    def undo_last_stroke(self):
+        if self.current_stroke:
+            for item_id in self.current_stroke:
+                try:
+                    self.canvas.delete(item_id)
+                except Exception:
+                    pass
+            self.current_stroke = []
+            self.ctrl_pts.clear()
+        elif self.strokes:
+            last_stroke = self.strokes.pop()
+            for item_id in last_stroke:
+                try:
+                    self.canvas.delete(item_id)
+                except Exception:
+                    pass
+
+        self.has_ink = bool(self.strokes or self.current_stroke)
+        if not self.has_ink:
+            self.stroke_points.clear()
+        if not self.has_ink and not self.is_drawing_active and self.cursor_id is None:
+            self.win.withdraw()
+            self.is_visible = False
+        return not self.has_ink
+
     def add_screen_point(self, sx, sy, pen_down=True):
         self.show()
         self.is_drawing_active = True
@@ -714,6 +1246,7 @@ class AirCanvasOverlay:
         )
 
         if pen_down:
+            self.stroke_points.append((int(sx), int(sy)))
             if self.ctrl_pts:
                 px, py = self.ctrl_pts[-1]
                 dist = math.hypot(sx - px, sy - py)
@@ -725,20 +1258,67 @@ class AirCanvasOverlay:
                         self.ctrl_pts[0], self.ctrl_pts[1], self.ctrl_pts[2], self.ctrl_pts[3],
                         num_points=max(6, min(int(dist // 18), 16))
                     )
-                    self.canvas.create_line(
+                    seg_id = self.canvas.create_line(
                         *spline_coords,
                         fill="#FF2E54", width=5, capstyle=tk.ROUND, joinstyle=tk.ROUND, smooth=True
                     )
                 else:
-                    self.canvas.create_line(
+                    seg_id = self.canvas.create_line(
                         px, py, sx, sy,
                         fill="#FF2E54", width=5, capstyle=tk.ROUND, joinstyle=tk.ROUND, smooth=True
                     )
+                self.current_stroke.append(seg_id)
                 self.has_ink = True
             else:
                 self.ctrl_pts.append((sx, sy))
         else:
+            self._finish_current_stroke()
             self.ctrl_pts.clear()
+
+    def capture_slide_snapshot(self, slide_num, crop_rect=None, label="NOTE"):
+        self._finish_current_stroke()
+        if not self.has_ink:
+            return None, None
+        try:
+            os.makedirs(SNAPSHOT_DIR, exist_ok=True)
+            stamp_file = time.strftime("%Y%m%d_%H%M%S")
+            safe_lbl = re.sub(r"[^A-Za-z0-9_-]+", "_", (label or "NOTE").upper())
+            filename = f"slide_{int(slide_num)}_{safe_lbl}_{stamp_file}.png"
+            filepath = os.path.join(SNAPSHOT_DIR, filename)
+
+            was_visible = self.is_visible
+            prev_cursor = self.cursor_id
+            if prev_cursor is not None:
+                self.canvas.itemconfigure(prev_cursor, state="hidden")
+            if not was_visible:
+                self.win.deiconify()
+                self.win.attributes("-topmost", True)
+            self.win.update_idletasks()
+
+            bbox = crop_rect if (crop_rect and len(crop_rect) == 4) else self.get_ink_bbox(pad=36)
+            if bbox:
+                x0, y0, x1, y1 = bbox
+                x0 = max(0, min(int(x0), self.screen_w - 2))
+                y0 = max(0, min(int(y0), self.screen_h - 2))
+                x1 = max(x0 + 40, min(int(x1), self.screen_w))
+                y1 = max(y0 + 40, min(int(y1), self.screen_h))
+                used_bbox = [x0, y0, x1, y1]
+                grabbed = ImageGrab.grab(bbox=(x0, y0, x1, y1))
+            else:
+                used_bbox = [0, 0, self.screen_w, self.screen_h]
+                grabbed = ImageGrab.grab(bbox=(0, 0, self.screen_w, self.screen_h))
+
+            grabbed.save(filepath, "PNG")
+
+            if prev_cursor is not None:
+                self.canvas.itemconfigure(prev_cursor, state="normal")
+            if not was_visible:
+                self.win.withdraw()
+
+            return filepath, used_bbox
+        except Exception as e:
+            print(f"[WARN] Snapshot capture failed: {e}")
+            return None, None
 
     def step_grace_or_lift(self):
         if self.is_drawing_active:
@@ -749,6 +1329,7 @@ class AirCanvasOverlay:
             self.lift_pen()
 
     def lift_pen(self):
+        self._finish_current_stroke()
         self.is_drawing_active = False
         self.missed_draw_frames = 0
         self.ctrl_pts.clear()
@@ -758,25 +1339,53 @@ class AirCanvasOverlay:
 
     def clear_all(self):
         self.canvas.delete("all")
+        self.strokes.clear()
+        self.current_stroke.clear()
+        self.stroke_points.clear()
         self.has_ink = False
         self.lift_pen()
 
 
 # ==============================================================================
-# 1D. NON-BLOCKING DEFAULT-MIC IN-MEMORY VOICE ENGINE + SMART TAGS
+# 1D. RESIZABLE LIVE SESSION LOG, STARRED SLIDES, Q&A PARKING LOT & EXPORT
 # ==============================================================================
 class VoiceStickyNoteManager:
-    def __init__(self, root, slide_tracker, os_dispatcher=None, on_state_change=None):
+    MIN_W = 420
+    MIN_H = 310
+    DEFAULT_W = 540
+    DEFAULT_H = 440
+    EDGE_TOL = 7
+
+    def __init__(
+        self,
+        root,
+        slide_tracker,
+        knowledge_base: TraceableSlideKnowledgeBase,
+        os_dispatcher=None,
+        on_state_change=None,
+        on_focus_word=None,
+        on_zoom_command=None,
+        on_zoom_percent=None,
+        on_bookmark_command=None,
+        on_jump_to_slide=None,
+    ):
         self.root = root
         self.slide_tracker = slide_tracker
+        self.kb = knowledge_base
         self.os_dispatcher = os_dispatcher
         self.on_state_change = on_state_change
-        self.structured_notes = []
+        self.on_focus_word = on_focus_word
+        self.on_zoom_command = on_zoom_command
+        self.on_zoom_percent = on_zoom_percent
+        self.on_bookmark_command = on_bookmark_command
+        self.on_jump_to_slide = on_jump_to_slide
+
         self.last_spoken_word = ""
         self.is_listening = False
         self.note_win = None
         self.status_lbl = None
         self.slide_badge_lbl = None
+        self.star_btn_lbl = None
         self.toggle_rec_btn = None
         self.notes_text_widget = None
         self.pred_chips_frame = None
@@ -784,7 +1393,16 @@ class VoiceStickyNoteManager:
         self.entry_box = None
         self.whisper_model = None
         self.active_mic_name = "Default Mic"
-        os.makedirs("results", exist_ok=True)
+        self._audio_queue = queue.Queue(maxsize=12)
+        self._worker_started = False
+        self._on_phrase_callback = None
+        self._is_compact = False
+        self._saved_geometry = None
+        self._pending_qa_capture = False
+        os.makedirs(str(RUNTIME_DIR / "results"), exist_ok=True)
+        os.makedirs(SNAPSHOT_DIR, exist_ok=True)
+
+        self._build_window_hidden()
 
         if HAS_WHISPER_AI:
             threading.Thread(target=self._init_whisper_ai, daemon=True).start()
@@ -795,7 +1413,25 @@ class VoiceStickyNoteManager:
         except Exception:
             self.whisper_model = None
 
-    def _set_status_safe(self, text, color="#B45309"):
+    def _ensure_transcription_worker(self):
+        if self._worker_started:
+            return
+        self._worker_started = True
+        threading.Thread(target=self._transcription_worker_loop, daemon=True).start()
+
+    def _transcription_worker_loop(self):
+        while True:
+            item = self._audio_queue.get()
+            if item is None:
+                self._audio_queue.task_done()
+                continue
+            audio_data, s_num, deck, s_title, stamp, cb = item
+            try:
+                self._process_in_memory_audio(audio_data, s_num, deck, s_title, stamp, cb)
+            finally:
+                self._audio_queue.task_done()
+
+    def _set_status_safe(self, text, color="#92400E"):
         def _apply():
             if self.status_lbl is not None and self.status_lbl.winfo_exists():
                 self.status_lbl.configure(text=text, fg=color)
@@ -804,25 +1440,321 @@ class VoiceStickyNoteManager:
         except Exception:
             pass
 
-    def _ensure_window(self):
+    def toggle_notes_window_visibility(self):
+        if self.note_win is not None and self.note_win.winfo_exists() and self.note_win.winfo_ismapped():
+            self.note_win.withdraw()
+            return False
+        self._show_window()
+        return True
+
+    def log_bookmark_event(self, text_msg: str, slide_num: int):
+        stamp = time.strftime("%H:%M:%S")
+        if self.notes_text_widget is not None and self.notes_text_widget.winfo_exists():
+            if self.notes_text_widget.get("1.0", tk.END).strip():
+                self.notes_text_widget.insert(tk.END, "\n\n")
+            self.notes_text_widget.insert(tk.END, f"[{stamp} • Slide {slide_num}] ", "header_tag")
+            self.notes_text_widget.insert(tk.END, " 📌 PIN QUEUE ", "cmd_tag")
+            self.notes_text_widget.insert(tk.END, " " + text_msg)
+            self.notes_text_widget.see(tk.END)
+        self._set_status_safe(f"📌 {text_msg}", "#136DEC")
+
+    def open_saved_questions_dialog(self, show_log_behind=True):
+        if show_log_behind:
+            self._show_window()
+        all_qa = self.kb.get_all_parked_qa()
+
+        modal = tk.Toplevel(self.root)
+        modal.title("📌 Saved Audience Questions (Q&A)")
+        modal.geometry("560x430")
+        modal.configure(bg="#FFFFFF")
+        modal.lift()
+        modal.focus_force()
+
+        tk.Label(
+            modal, text="📌 Saved Questions (Chronological Q&A List)",
+            font=("Segoe UI", 13, "bold"), fg="#0F172A", bg="#FFFFFF", pady=10
+        ).pack()
+
+        if not all_qa:
+            tk.Label(
+                modal,
+                text="No questions saved yet.\n\nSay 'Save question: <your question>' or click '+ Park Q&A' to add one.",
+                font=("Segoe UI", 9), fg="#64748B", bg="#FFFFFF", pady=24
+            ).pack()
+            return
+
+        list_frame = tk.Frame(modal, bg="#F8FAFC", padx=14, pady=10)
+        list_frame.pack(fill="both", expand=True, padx=20, pady=(0, 10))
+
+        for idx, q in enumerate(all_qa, start=1):
+            row = tk.Frame(
+                list_frame, bg="#FFFFFF", highlightthickness=1, highlightbackground="#DDD6FE",
+                padx=12, pady=8
+            )
+            row.pack(fill="x", pady=4)
+
+            q_lbl = tk.Label(
+                row,
+                text=f"Q{idx}. [{q.timestamp} • Slide #{q.slide_number}]  {q.question_text}",
+                font=("Segoe UI", 9, "bold"),
+                fg="#1E293B", bg="#FFFFFF", anchor="w", justify="left", wraplength=390
+            )
+            q_lbl.pack(side="left", fill="x", expand=True)
+
+            jump_btn = tk.Label(
+                row, text=f"Slide #{q.slide_number} →", font=("Segoe UI", 8, "bold"),
+                fg="#FFFFFF", bg="#6D28D9", padx=10, pady=3, cursor="hand2"
+            )
+            jump_btn.pack(side="right")
+
+            def _go(target=q.slide_number):
+                modal.destroy()
+                if self.on_jump_to_slide:
+                    self.on_jump_to_slide(target)
+
+            jump_btn.bind("<Button-1>", lambda e, fn=_go: fn())
+
+    def open_starred_slides_deck_dialog(self):
+        starred_list = self.kb.get_starred_slides()
+        if not starred_list:
+            messagebox.showinfo(
+                "Starred Slides",
+                "No slides are starred yet.\n\nHold Pinky-Up (0.65s), say 'Star slide', or click '☆ Star Slide' to mark an important slide."
+            )
+            return
+
+        modal = tk.Toplevel(self.root)
+        modal.title("⭐ Starred Important Slides")
+        modal.geometry("580x460")
+        modal.configure(bg="#FFFFFF")
+        modal.lift()
+        modal.focus_force()
+
+        tk.Label(
+            modal, text="⭐ Starred Slides — Spoken Highlights & Slide Jump",
+            font=("Segoe UI", 13, "bold"), fg="#0F172A", bg="#FFFFFF", pady=10
+        ).pack()
+
+        list_frame = tk.Frame(modal, bg="#F8FAFC", padx=14, pady=10)
+        list_frame.pack(fill="both", expand=True, padx=20, pady=(0, 10))
+
+        for rec in starred_list:
+            card = tk.Frame(
+                list_frame, bg="#FFFFFF", highlightthickness=1, highlightbackground="#FDE047",
+                padx=12, pady=8
+            )
+            card.pack(fill="x", pady=5)
+
+            top_r = tk.Frame(card, bg="#FFFFFF")
+            top_r.pack(fill="x")
+
+            tk.Label(
+                top_r,
+                text=f"Slide #{rec.slide_number}  •  {len(rec.segments)} spoken lines, {len(rec.snapshots)} images",
+                font=("Segoe UI", 9, "bold"), fg="#0F172A", bg="#FFFFFF", anchor="w"
+            ).pack(side="left", fill="x", expand=True)
+
+            jump_btn = tk.Label(
+                top_r, text="Go to Slide →", font=("Segoe UI", 8, "bold"),
+                fg="#FFFFFF", bg="#136DEC", padx=10, pady=3, cursor="hand2"
+            )
+            jump_btn.pack(side="right")
+
+            def _go(target=rec.slide_number):
+                modal.destroy()
+                if self.on_jump_to_slide:
+                    self.on_jump_to_slide(target)
+
+            jump_btn.bind("<Button-1>", lambda e, fn=_go: fn())
+
+            if rec.segments:
+                talked_txt = " • ".join(f"[{s.timestamp}] {s.clean_text}" for s in rec.segments)
+            else:
+                talked_txt = "(No spoken lines recorded on this slide yet.)"
+
+            tk.Label(
+                card, text=f"Talked about: {talked_txt}",
+                font=("Segoe UI", 8), fg="#475569", bg="#FFFFFF",
+                anchor="w", justify="left", wraplength=480
+            ).pack(fill="x", pady=(4, 0))
+
+        bottom = tk.Frame(modal, bg="#FFFFFF", pady=8)
+        bottom.pack(fill="x", padx=20)
+
+        tk.Button(
+            bottom, text="📤 Export Starred Slides Only", font=("Segoe UI", 9, "bold"),
+            bg="#DC2626", fg="#FFFFFF", relief="flat", padx=14, pady=6, cursor="hand2",
+            command=lambda: (modal.destroy(), self.open_share_dialog(default_starred_only=True))
+        ).pack(side="left")
+
+    def park_question_on_current_slide(self, question_text: str, slide_override=None, show_window=False):
+        clean_q = (question_text or "").strip()
+        if not clean_q:
+            return False
+        if show_window:
+            self._show_window()
+        win_t = self.os_dispatcher._get_active_window_title() if self.os_dispatcher else ""
+        s_num, deck, _ = self.slide_tracker.get_live_slide_info(win_t)
+        target_s = max(1, int(slide_override if slide_override is not None else s_num))
+        self.kb.set_deck_title(deck)
+        stamp = time.strftime("%H:%M:%S")
+        qa_item = self.kb.record_parked_qa(target_s, clean_q, timestamp=stamp)
+        if not qa_item:
+            return False
+
+        try:
+            with open(VOICE_NOTES_FILE, "a", encoding="utf-8") as f:
+                f.write(f"[{stamp} | Slide {target_s} | PARKED Q&A] {qa_item.question_text}\n")
+        except Exception:
+            pass
+
+        if self.notes_text_widget is not None and self.notes_text_widget.winfo_exists():
+            if self.notes_text_widget.get("1.0", tk.END).strip():
+                self.notes_text_widget.insert(tk.END, "\n\n")
+            self.notes_text_widget.insert(tk.END, f"[{stamp} • Slide {target_s}] ", "header_tag")
+            self.notes_text_widget.insert(tk.END, " 📌 PARKED Q&A ", "qa_tag")
+            self.notes_text_widget.insert(tk.END, " " + qa_item.question_text)
+            self.notes_text_widget.see(tk.END)
+
+        self._set_status_safe(f"📌 Parked Q&A on Slide #{target_s} [{stamp}] (Say 'Show questions' anytime)", "#6D28D9")
+        return True
+
+    def prompt_park_qa_dialog(self):
+        self._show_window()
+        win_t = self.os_dispatcher._get_active_window_title() if self.os_dispatcher else ""
+        s_num, _, _ = self.slide_tracker.get_live_slide_info(win_t)
+        q_txt = simpledialog.askstring(
+            "Park Audience Question",
+            f"Question or follow-up to park for Slide #{s_num}:",
+            parent=self.note_win
+        )
+        if q_txt and q_txt.strip():
+            self.park_question_on_current_slide(q_txt.strip(), slide_override=s_num, show_window=True)
+
+    def toggle_star_current_slide(self, slide_override=None, force_true=False, show_window=False):
+        if show_window:
+            self._show_window()
+        win_t = self.os_dispatcher._get_active_window_title() if self.os_dispatcher else ""
+        s_num, deck, _ = self.slide_tracker.get_live_slide_info(win_t)
+        target_s = max(1, int(slide_override if slide_override is not None else s_num))
+        self.kb.set_deck_title(deck)
+
+        curr = self.kb.get_slide_entry(target_s)
+        if force_true and curr.starred:
+            updated = curr
+        else:
+            updated = self.kb.toggle_slide_star(target_s)
+
+        stamp = time.strftime("%H:%M:%S")
+        if updated.starred:
+            pic_path = SlideContextTracker.capture_current_slide_picture(target_s, label="STARRED")
+            if pic_path:
+                self.kb.record_slide_snapshot(
+                    target_s,
+                    pic_path,
+                    caption=f"Starred Slide #{target_s} picture",
+                    timestamp=stamp,
+                )
+
+        self._refresh_star_button_ui(updated)
+        self._update_slide_badge()
+
+        if updated.starred:
+            if self.notes_text_widget is not None and self.notes_text_widget.winfo_exists():
+                if self.notes_text_widget.get("1.0", tk.END).strip():
+                    self.notes_text_widget.insert(tk.END, "\n\n")
+                self.notes_text_widget.insert(tk.END, f"[{stamp} • Slide {target_s}] ", "header_tag")
+                self.notes_text_widget.insert(tk.END, " ⭐ STARRED ", "star_tag")
+                self.notes_text_widget.insert(tk.END, f" Marked Slide #{target_s} as important.")
+                self.notes_text_widget.see(tk.END)
+            self._set_status_safe(f"⭐ Starred Slide #{target_s} & captured slide image", "#B91C1C")
+        else:
+            if self.notes_text_widget is not None and self.notes_text_widget.winfo_exists():
+                if self.notes_text_widget.get("1.0", tk.END).strip():
+                    self.notes_text_widget.insert(tk.END, "\n\n")
+                self.notes_text_widget.insert(tk.END, f"[{stamp} • Slide {target_s}] ", "header_tag")
+                self.notes_text_widget.insert(tk.END, " ☆ UNSTARRED ", "cmd_tag")
+                self.notes_text_widget.insert(tk.END, f" Unstarred Slide #{target_s}.")
+                self.notes_text_widget.see(tk.END)
+            self._set_status_safe(f"Unstarred Slide #{target_s}", "#475569")
+
+    def _refresh_star_button_ui(self, entry: SlideTraceEntry | None = None):
+        if self.star_btn_lbl is None or not self.star_btn_lbl.winfo_exists():
+            return
+        if entry is None:
+            win_t = self.os_dispatcher._get_active_window_title() if self.os_dispatcher else ""
+            s_num, _, _ = self.slide_tracker.get_live_slide_info(win_t)
+            entry = self.kb.get_slide_entry(s_num)
+        if entry.starred:
+            self.star_btn_lbl.configure(text="★ Starred", fg="#FFFFFF", bg="#DC2626")
+        else:
+            self.star_btn_lbl.configure(text="☆ Star Slide", fg="#713F12", bg="#FDE047")
+
+    def _toggle_compact_mode(self, tw, body_container):
+        if not self._is_compact:
+            self._saved_geometry = tw.geometry()
+            body_container.pack_forget()
+            tw.minsize(self.MIN_W, 92)
+            tw.geometry(f"{max(tw.winfo_width(), self.MIN_W)}x96+{tw.winfo_x()}+{tw.winfo_y()}")
+            self._is_compact = True
+        else:
+            body_container.pack(fill="both", expand=True)
+            tw.minsize(self.MIN_W, self.MIN_H)
+            if self._saved_geometry:
+                tw.geometry(self._saved_geometry)
+            else:
+                tw.geometry(f"{self.DEFAULT_W}x{self.DEFAULT_H}+{tw.winfo_x()}+{tw.winfo_y()}")
+            self._is_compact = False
+
+    def _sync_notes_from_kb(self):
+        if self.notes_text_widget is None or not self.notes_text_widget.winfo_exists():
+            return
+        self.notes_text_widget.delete("1.0", tk.END)
+        first = True
+        for rec in self.kb.get_all_slides_sorted():
+            if rec.starred:
+                if not first:
+                    self.notes_text_widget.insert(tk.END, "\n\n")
+                first = False
+                t_part = rec.starred_at or time.strftime("%H:%M:%S")
+                self.notes_text_widget.insert(tk.END, f"[{t_part} • Slide {rec.slide_number}] ", "header_tag")
+                self.notes_text_widget.insert(tk.END, " ⭐ STARRED ", "star_tag")
+                self.notes_text_widget.insert(tk.END, f" Marked Slide #{rec.slide_number} as important.")
+            for ev in TraceableSlideKnowledgeBase.get_chronological_items_for_slide(rec):
+                if not first:
+                    self.notes_text_widget.insert(tk.END, "\n\n")
+                first = False
+                self.notes_text_widget.insert(tk.END, f"[{ev['timestamp']} • Slide {rec.slide_number}] ", "header_tag")
+                if ev["kind"] == "speech":
+                    self.notes_text_widget.insert(tk.END, ev["text"])
+                elif ev["kind"] == "qa":
+                    self.notes_text_widget.insert(tk.END, " 📌 PARKED Q&A ", "qa_tag")
+                    self.notes_text_widget.insert(tk.END, " " + ev["text"])
+                elif ev["kind"] == "snapshot":
+                    self.notes_text_widget.insert(tk.END, " 📸 IMAGE ", "imp_tag")
+                    self.notes_text_widget.insert(tk.END, " " + ev["caption"])
+        self.notes_text_widget.see(tk.END)
+
+    def _build_window_hidden(self):
         if self.note_win is not None and self.note_win.winfo_exists():
-            self.note_win.deiconify()
-            self.note_win.attributes("-topmost", True)
-            self._update_slide_badge()
             return
 
         sw = self.root.winfo_screenwidth()
+        start_x = max(20, sw - self.DEFAULT_W - 28)
+        start_y = 76
+
         self.note_win = tw = tk.Toplevel(self.root)
         tw.overrideredirect(True)
-        tw.geometry(f"460x365+{sw - 485}+72")
+        tw.geometry(f"{self.DEFAULT_W}x{self.DEFAULT_H}+{start_x}+{start_y}")
+        tw.minsize(self.MIN_W, self.MIN_H)
         tw.attributes("-topmost", True)
-        tw.configure(bg="#FEF08A", highlightthickness=2, highlightbackground="#EAB308")
+        tw.configure(bg="#FACC15", highlightthickness=2, highlightbackground="#CA8A04")
 
-        header = tk.Frame(tw, bg="#FDE047", padx=10, pady=6)
+        header = tk.Frame(tw, bg="#FDE047", padx=10, pady=7)
         header.pack(fill="x")
 
         tk.Label(
-            header, text="🎙️ SLIDE-AWARE VOICE NOTES",
+            header, text="🎙️ LIVE SESSION LOG",
             font=("Segoe UI", 9, "bold"), fg="#713F12", bg="#FDE047"
         ).pack(side="left")
 
@@ -831,140 +1763,292 @@ class VoiceStickyNoteManager:
             fg="#713F12", bg="#FDE047", cursor="hand2"
         )
         close_btn.pack(side="right")
-        close_btn.bind("<Button-1>", lambda e: self._close_sticky_window())
+        close_btn.bind("<Button-1>", lambda e: self._hide_sticky_window_only())
 
         share_btn = tk.Label(
-            header, text=" 📤 Share ", font=("Segoe UI", 8, "bold"),
-            fg="#FFFFFF", bg="#136DEC", padx=8, pady=2, cursor="hand2"
+            header, text=" 📤 Review & Share ", font=("Segoe UI", 8, "bold"),
+            fg="#FFFFFF", bg="#136DEC", padx=9, pady=3, cursor="hand2"
         )
         share_btn.pack(side="right", padx=(0, 6))
         share_btn.bind("<Button-1>", lambda e: self.open_share_dialog())
 
         self.toggle_rec_btn = tk.Label(
-            header, text=" 🎙️ Start Mic ", font=("Segoe UI", 8, "bold"),
-            fg="#FFFFFF", bg="#16A34A", padx=8, pady=2, cursor="hand2"
+            header,
+            text=" ⏹ Stop Mic " if self.is_listening else " 🎙️ Start Mic ",
+            font=("Segoe UI", 8, "bold"),
+            fg="#FFFFFF",
+            bg="#DC2626" if self.is_listening else "#16A34A",
+            padx=9, pady=3, cursor="hand2"
         )
         self.toggle_rec_btn.pack(side="right", padx=(0, 6))
         self.toggle_rec_btn.bind("<Button-1>", lambda e: self.toggle_continuous_listening())
 
-        slide_strip = tk.Frame(tw, bg="#FEF9C3", padx=10, pady=3)
+        body_container = tk.Frame(tw, bg="#FEF9C3")
+        body_container.pack(fill="both", expand=True)
+
+        compact_btn = tk.Label(
+            header, text=" − ", font=("Segoe UI", 9, "bold"),
+            fg="#713F12", bg="#FEF08A", padx=5, pady=1, cursor="hand2"
+        )
+        compact_btn.pack(side="right", padx=(0, 6))
+        compact_btn.bind("<Button-1>", lambda e: self._toggle_compact_mode(tw, body_container))
+
+        slide_strip = tk.Frame(body_container, bg="#FEF08A", padx=10, pady=5)
         slide_strip.pack(fill="x")
-        s_num, deck, s_title = self.slide_tracker.get_live_slide_info(
-            self.os_dispatcher._get_active_window_title() if self.os_dispatcher else ""
-        )
+        win_t = self.os_dispatcher._get_active_window_title() if self.os_dispatcher else ""
+        s_num, deck, _ = self.slide_tracker.get_live_slide_info(win_t)
         self.slide_badge_lbl = tk.Label(
-            slide_strip, text=f"📑 Active Slide: #{s_num} — {s_title} ({deck[:22]})",
-            font=("Segoe UI", 8, "bold"), fg="#1E40AF", bg="#FEF9C3", anchor="w"
+            slide_strip, text=f"📑 Slide #{s_num} — {deck[:28]}",
+            font=("Segoe UI", 8, "bold"), fg="#1E3A8A", bg="#FEF08A", anchor="w"
         )
-        self.slide_badge_lbl.pack(fill="x")
+        self.slide_badge_lbl.pack(side="left", fill="x", expand=True)
+
+        tool_strip = tk.Frame(body_container, bg="#FEF08A", padx=10, pady=4)
+        tool_strip.pack(fill="x")
+
+        self.star_btn_lbl = tk.Label(
+            tool_strip, text="☆ Star Slide", font=("Segoe UI", 8, "bold"),
+            fg="#713F12", bg="#FDE047", highlightthickness=1, highlightbackground="#CA8A04",
+            padx=9, pady=2, cursor="hand2"
+        )
+        self.star_btn_lbl.pack(side="left", padx=(0, 6))
+        self.star_btn_lbl.bind("<Button-1>", lambda e: self.toggle_star_current_slide(show_window=True))
+
+        starred_deck_btn = tk.Label(
+            tool_strip, text="⭐ Starred List", font=("Segoe UI", 8, "bold"),
+            fg="#991B1B", bg="#FEE2E2", highlightthickness=1, highlightbackground="#FCA5A5",
+            padx=9, pady=2, cursor="hand2"
+        )
+        starred_deck_btn.pack(side="left", padx=(0, 6))
+        starred_deck_btn.bind("<Button-1>", lambda e: self.open_starred_slides_deck_dialog())
+
+        view_qa_btn = tk.Label(
+            tool_strip, text="📌 Saved Q&A", font=("Segoe UI", 8, "bold"),
+            fg="#5B21B6", bg="#EDE9FE", highlightthickness=1, highlightbackground="#C4B5FD",
+            padx=9, pady=2, cursor="hand2"
+        )
+        view_qa_btn.pack(side="right", padx=(6, 0))
+        view_qa_btn.bind("<Button-1>", lambda e: self.open_saved_questions_dialog(show_log_behind=True))
+
+        park_qa_btn = tk.Label(
+            tool_strip, text="+ Park Q&A", font=("Segoe UI", 8, "bold"),
+            fg="#FFFFFF", bg="#6D28D9", padx=9, pady=2, cursor="hand2"
+        )
+        park_qa_btn.pack(side="right")
+        park_qa_btn.bind("<Button-1>", lambda e: self.prompt_park_qa_dialog())
 
         self.status_lbl = tk.Label(
-            tw, text="Click Start Mic OR hold ✌️ to record (Important, Remember, Slide, Gesture, Exam)!",
-            font=("Segoe UI", 8, "bold"), fg="#B45309", bg="#FEF08A", anchor="w", padx=10, pady=2
+            body_container, text="Start on Slide 1 -> navigate via WAVE. Voice: 'Bookmark/Return slide', 'Star slide', 'Focus', 'Show questions'.",
+            font=("Segoe UI", 8, "bold"), fg="#92400E", bg="#FEF9C3", anchor="w", padx=10, pady=3
         )
         self.status_lbl.pack(fill="x")
 
-        pred_bar = tk.Frame(tw, bg="#FEF9C3", padx=8, pady=4, highlightthickness=1, highlightbackground="#FDE047")
-        pred_bar.pack(fill="x", padx=8, pady=(2, 4))
+        pred_bar = tk.Frame(body_container, bg="#FEF9C3", padx=8, pady=3)
+        pred_bar.pack(fill="x", padx=4)
 
         tk.Label(
-            pred_bar, text="🔮 Next:", font=("Segoe UI", 7, "bold"),
+            pred_bar, text="Actions:", font=("Segoe UI", 7, "bold"),
             fg="#854D0E", bg="#FEF9C3"
-        ).pack(side="left", padx=(0, 4))
+        ).pack(side="left", padx=(2, 4))
 
         self.pred_chips_frame = tk.Frame(pred_bar, bg="#FEF9C3")
         self.pred_chips_frame.pack(side="left", fill="x", expand=True)
-        self._refresh_prediction_chips()
+        self._refresh_action_chips()
 
-        text_frame = tk.Frame(tw, bg="#FEF08A", padx=10, pady=4)
+        text_frame = tk.Frame(body_container, bg="#FEF9C3", padx=8, pady=4)
         text_frame.pack(fill="both", expand=True)
 
+        scrollbar = tk.Scrollbar(text_frame, orient="vertical")
+        scrollbar.pack(side="right", fill="y")
+
         self.notes_text_widget = tk.Text(
-            text_frame, font=("Segoe UI", 9), fg="#0F172A", bg="#FEF9C3",
-            wrap="word", relief="flat", padx=8, pady=6, height=8
+            text_frame, font=("Segoe UI", 9), fg="#0F172A", bg="#FFFBEB",
+            wrap="word", relief="flat", padx=10, pady=8, height=8,
+            yscrollcommand=scrollbar.set, highlightthickness=1, highlightbackground="#FDE68A"
         )
-        self.notes_text_widget.pack(fill="both", expand=True)
+        self.notes_text_widget.pack(side="left", fill="both", expand=True)
+        scrollbar.config(command=self.notes_text_widget.yview)
+
         self.notes_text_widget.tag_configure("header_tag", font=("Segoe UI", 8, "bold"), foreground="#1E40AF")
         self.notes_text_widget.tag_configure("imp_tag", font=("Segoe UI", 8, "bold"), foreground="#B91C1C", background="#FEE2E2")
+        self.notes_text_widget.tag_configure("star_tag", font=("Segoe UI", 8, "bold"), foreground="#92400E", background="#FDE047")
         self.notes_text_widget.tag_configure("cmd_tag", font=("Segoe UI", 8, "bold"), foreground="#15803D", background="#DCFCE7")
+        self.notes_text_widget.tag_configure("qa_tag", font=("Segoe UI", 8, "bold"), foreground="#5B21B6", background="#EDE9FE")
 
-        bottom_bar = tk.Frame(tw, bg="#FDE047", padx=8, pady=6)
+        bottom_bar = tk.Frame(body_container, bg="#FDE047", padx=8, pady=7)
         bottom_bar.pack(fill="x", side="bottom")
 
         self.entry_box = tk.Entry(
             bottom_bar, textvariable=self.entry_var,
-            font=("Segoe UI", 9), bg="#FEFCE8", fg="#0F172A", relief="flat"
+            font=("Segoe UI", 9), bg="#FFFFFF", fg="#0F172A", relief="flat",
+            highlightthickness=1, highlightbackground="#EAB308"
         )
-        self.entry_box.pack(side="left", fill="x", expand=True, padx=(0, 6), ipady=3)
+        self.entry_box.pack(side="left", fill="x", expand=True, padx=(0, 6), ipady=4)
         self.entry_box.bind("<Return>", lambda e: self._submit_entry_box())
-        self.entry_box.bind("<KeyRelease>", self._on_typing_update_predictions)
 
         clear_btn = tk.Label(
             bottom_bar, text="Clear", font=("Segoe UI", 8, "bold"),
-            fg="#713F12", bg="#FEF08A", padx=6, pady=3, cursor="hand2"
+            fg="#713F12", bg="#FEF9C3", padx=8, pady=4, cursor="hand2"
         )
-        clear_btn.pack(side="right", padx=(4, 0))
+        clear_btn.pack(side="right", padx=(4, 4))
         clear_btn.bind("<Button-1>", lambda e: self._clear_notes())
 
         save_btn = tk.Label(
             bottom_bar, text="Add", font=("Segoe UI", 8, "bold"),
-            fg="#FFFFFF", bg="#CA8A04", padx=8, pady=3, cursor="hand2"
+            fg="#FFFFFF", bg="#CA8A04", padx=10, pady=4, cursor="hand2"
         )
         save_btn.pack(side="right")
         save_btn.bind("<Button-1>", lambda e: self._submit_entry_box())
 
-        def _start_move(event):
-            tw._drag_x = event.x
-            tw._drag_y = event.y
+        resize_grip = tk.Label(
+            bottom_bar, text=" ⤡ ", font=("Segoe UI", 10, "bold"),
+            fg="#713F12", bg="#FDE047", cursor="size_nw_se"
+        )
+        resize_grip.pack(side="right", padx=(2, 0))
 
-        def _do_move(event):
-            x = tw.winfo_x() + (event.x - tw._drag_x)
-            y = tw.winfo_y() + (event.y - tw._drag_y)
-            tw.geometry(f"+{x}+{y}")
+        drag_state = {"mode": None, "x_root": 0, "y_root": 0, "x": 0, "y": 0, "w": 0, "h": 0}
 
-        header.bind("<ButtonPress-1>", _start_move)
-        header.bind("<B1-Motion>", _do_move)
+        def _detect_edge_mode(event):
+            w = max(tw.winfo_width(), 1)
+            h = max(tw.winfo_height(), 1)
+            px, py = event.x, event.y
+            near_right = (w - px) <= self.EDGE_TOL
+            near_left = px <= self.EDGE_TOL
+            near_bottom = (h - py) <= self.EDGE_TOL
+            if near_right and near_bottom:
+                return "se"
+            if near_left and near_bottom:
+                return "sw"
+            if near_right:
+                return "e"
+            if near_left:
+                return "w"
+            if near_bottom:
+                return "s"
+            return None
+
+        def _on_win_motion(event):
+            if drag_state["mode"]:
+                return
+            mode = _detect_edge_mode(event)
+            cur_map = {
+                "se": "size_nw_se",
+                "sw": "size_ne_sw",
+                "e": "sb_h_double_arrow",
+                "w": "sb_h_double_arrow",
+                "s": "sb_v_double_arrow",
+            }
+            tw.configure(cursor=cur_map.get(mode, ""))
+
+        def _begin_drag_or_resize(event, forced_mode=None):
+            mode = forced_mode or _detect_edge_mode(event)
+            drag_state.update({
+                "mode": mode or "move",
+                "x_root": event.x_root,
+                "y_root": event.y_root,
+                "x": tw.winfo_x(),
+                "y": tw.winfo_y(),
+                "w": max(tw.winfo_width(), self.MIN_W),
+                "h": max(tw.winfo_height(), 92 if self._is_compact else self.MIN_H),
+            })
+
+        def _do_drag_or_resize(event):
+            mode = drag_state["mode"]
+            if not mode:
+                return
+            dx = event.x_root - drag_state["x_root"]
+            dy = event.y_root - drag_state["y_root"]
+            min_h = 92 if self._is_compact else self.MIN_H
+
+            if mode == "move":
+                tw.geometry(f"+{drag_state['x'] + dx}+{drag_state['y'] + dy}")
+                return
+
+            nx, ny = drag_state["x"], drag_state["y"]
+            nw, nh = drag_state["w"], drag_state["h"]
+
+            if "e" in mode:
+                nw = max(self.MIN_W, drag_state["w"] + dx)
+            if "w" in mode:
+                cand_w = max(self.MIN_W, drag_state["w"] - dx)
+                nx = drag_state["x"] + (drag_state["w"] - cand_w)
+                nw = cand_w
+            if "s" in mode:
+                nh = max(min_h, drag_state["h"] + dy)
+
+            tw.geometry(f"{int(nw)}x{int(nh)}+{int(nx)}+{int(ny)}")
+            if not self._is_compact:
+                self._saved_geometry = f"{int(nw)}x{int(nh)}+{int(nx)}+{int(ny)}"
+
+        def _end_drag_or_resize(event):
+            drag_state["mode"] = None
+            tw.configure(cursor="")
+
+        tw.bind("<Motion>", _on_win_motion)
+        tw.bind("<ButtonPress-1>", lambda e: _begin_drag_or_resize(e) if _detect_edge_mode(e) else None)
+        tw.bind("<B1-Motion>", _do_drag_or_resize)
+        tw.bind("<ButtonRelease-1>", _end_drag_or_resize)
+
+        header.bind("<ButtonPress-1>", lambda e: _begin_drag_or_resize(e, "move"))
+        header.bind("<B1-Motion>", _do_drag_or_resize)
+        header.bind("<ButtonRelease-1>", _end_drag_or_resize)
+        header.bind("<Double-Button-1>", lambda e: self._toggle_compact_mode(tw, body_container))
+
+        resize_grip.bind("<ButtonPress-1>", lambda e: _begin_drag_or_resize(e, "se"))
+        resize_grip.bind("<B1-Motion>", _do_drag_or_resize)
+        resize_grip.bind("<ButtonRelease-1>", _end_drag_or_resize)
+
+        self._refresh_star_button_ui()
+        tw.withdraw()
+
+    def _show_window(self):
+        self._build_window_hidden()
+        if self.note_win is not None and self.note_win.winfo_exists():
+            self.note_win.deiconify()
+            self.note_win.attributes("-topmost", True)
+            self._sync_notes_from_kb()
+            self._update_slide_badge()
+            self._refresh_star_button_ui()
 
     def _update_slide_badge(self):
+        win_t = self.os_dispatcher._get_active_window_title() if self.os_dispatcher else ""
+        s_num, deck, _ = self.slide_tracker.get_live_slide_info(win_t)
+        entry = self.kb.get_slide_entry(s_num)
+
         if self.slide_badge_lbl is not None and self.slide_badge_lbl.winfo_exists():
-            win_t = self.os_dispatcher._get_active_window_title() if self.os_dispatcher else ""
-            s_num, deck, s_title = self.slide_tracker.get_live_slide_info(win_t)
-            self.slide_badge_lbl.configure(text=f"📑 Active Slide: #{s_num} — {s_title} ({deck[:22]})")
+            star_mark = " ⭐" if entry.starred else ""
+            qa_mark = f" 📌{len(entry.qa_items)}" if entry.qa_items else ""
+            q_list = list(self.slide_tracker.bookmark_queue)
+            bm_mark = f" [Queue: {','.join(str(x) for x in q_list)}]" if q_list else ""
+            self.slide_badge_lbl.configure(text=f"📑 Slide #{s_num}{star_mark}{qa_mark}{bm_mark} — {deck[:24]}")
+            self._refresh_star_button_ui(entry)
 
     def _clear_notes(self):
-        self.structured_notes.clear()
+        self.kb.clear_all_slides()
         if self.notes_text_widget is not None and self.notes_text_widget.winfo_exists():
             self.notes_text_widget.delete("1.0", tk.END)
 
-    def _refresh_prediction_chips(self):
+    def _refresh_action_chips(self):
         if self.pred_chips_frame is None or not self.pred_chips_frame.winfo_exists():
             return
         for child in self.pred_chips_frame.winfo_children():
             child.destroy()
 
-        suggestions = PredictiveContextSpeechEngine.get_next_word_predictions(self.last_spoken_word)
-        for word in suggestions:
+        actions = [
+            ("📌 Pin Slide", lambda: self.on_bookmark_command("pin") if self.on_bookmark_command else None),
+            ("↩ Return Next", lambda: self.on_bookmark_command("return") if self.on_bookmark_command else None),
+            ("🔍 Zoom 150%", lambda: self.on_zoom_percent(150) if self.on_zoom_percent else None),
+            ("🔍 Zoom 100%", lambda: self.on_zoom_percent(100) if self.on_zoom_percent else None),
+        ]
+        for label_txt, fn in actions:
             chip = tk.Label(
-                self.pred_chips_frame, text=word, font=("Segoe UI", 8, "bold"),
-                fg="#1E40AF", bg="#DBEAFE", padx=6, pady=1, cursor="hand2"
+                self.pred_chips_frame, text=label_txt, font=("Segoe UI", 7, "bold"),
+                fg="#1E40AF", bg="#DBEAFE", padx=6, pady=2, cursor="hand2"
             )
             chip.pack(side="left", padx=2)
-            chip.bind("<Button-1>", lambda e, w=word: self._on_click_prediction_chip(w))
+            chip.bind("<Button-1>", lambda e, cb=fn: cb())
 
-    def _on_click_prediction_chip(self, word):
-        self.add_note_entry(word)
-
-    def _on_typing_update_predictions(self, event=None):
-        txt = self.entry_var.get().strip()
-        if txt:
-            words = re.findall(r"\w+", txt.lower())
-            if words:
-                self.last_spoken_word = words[-1]
-                self._refresh_prediction_chips()
-
-    def _close_sticky_window(self):
-        if self.is_listening:
-            self.stop_continuous_listening()
+    def _hide_sticky_window_only(self):
         if self.note_win is not None and self.note_win.winfo_exists():
             self.note_win.withdraw()
 
@@ -975,21 +2059,88 @@ class VoiceStickyNoteManager:
             polished, last_w = PredictiveContextSpeechEngine.polish_sentence(txt)
             if last_w:
                 self.last_spoken_word = last_w
-            self.add_note_entry(polished)
+            self.add_note_entry(polished, show_window=True)
 
-    def add_note_entry(self, text, slide_override=None, time_override=None):
-        text = text.strip()
+    def add_ink_snapshot_note(self, slide_num, snapshot_path, caption=None, bbox=None):
+        if not snapshot_path:
+            return
+        stamp = time.strftime("%H:%M:%S")
+        win_t = self.os_dispatcher._get_active_window_title() if self.os_dispatcher else ""
+        _, deck, _ = self.slide_tracker.get_live_slide_info(win_t)
+        self.kb.set_deck_title(deck)
+        slide_label = f"Slide {int(slide_num)}"
+        text = caption or f"Slide ink snapshot ({os.path.basename(snapshot_path)})."
+        abs_snap = os.path.abspath(snapshot_path)
+
+        self.kb.record_slide_snapshot(
+            slide_number=int(slide_num),
+            snapshot_path=abs_snap,
+            caption=text,
+            bbox=bbox,
+            timestamp=stamp,
+        )
+
+        try:
+            with open(VOICE_NOTES_FILE, "a", encoding="utf-8") as f:
+                f.write(f"[{stamp} | {slide_label} | SNAPSHOT] {text} -> {abs_snap}\n")
+        except Exception:
+            pass
+
+        if self.notes_text_widget is not None and self.notes_text_widget.winfo_exists():
+            if self.notes_text_widget.get("1.0", tk.END).strip():
+                self.notes_text_widget.insert(tk.END, "\n\n")
+            self.notes_text_widget.insert(tk.END, f"[{stamp} • {slide_label}] ", "header_tag")
+            self.notes_text_widget.insert(tk.END, " ✏️ SNAPSHOT ", "imp_tag")
+            self.notes_text_widget.insert(tk.END, " " + text)
+            self.notes_text_widget.see(tk.END)
+        self._set_status_safe(f"✓ Saved ink snapshot on {slide_label}!", "#15803D")
+
+    def add_note_entry(self, text, slide_override=None, time_override=None, snapshot_path=None, show_window=False):
+        text = (text or "").strip()
         if not text:
             return False
 
+        sync_slide = PredictiveContextSpeechEngine.extract_sync_current_slide_command(text)
+        if sync_slide is not None:
+            self.slide_tracker.set_slide(sync_slide)
+            self._update_slide_badge()
+            self._set_status_safe(f"📑 Synced current slide to Slide #{sync_slide}", "#136DEC")
+            return True
+
+        if PredictiveContextSpeechEngine.extract_show_questions_command(text):
+            self.open_saved_questions_dialog(show_log_behind=True)
+            return True
+
+        if PredictiveContextSpeechEngine.is_exact_focus_word(text):
+            if self.on_focus_word:
+                self.on_focus_word()
+            self._set_status_safe("🔦 Toggled Focus Spotlight ('focus')", "#136DEC")
+            return True
+
+        zoom_pct = PredictiveContextSpeechEngine.extract_zoom_percent_command(text)
+        if zoom_pct is not None and self.on_zoom_percent:
+            self.on_zoom_percent(zoom_pct)
+            self._set_status_safe(f"🔍 Zoom set to {zoom_pct}% by voice", "#136DEC")
+            return True
+
+        zoom_cmd = PredictiveContextSpeechEngine.extract_zoom_mode_command(text)
+        if zoom_cmd and self.on_zoom_command:
+            self.on_zoom_command(zoom_cmd == "unlock")
+            self._set_status_safe(f"🔍 Zoom {zoom_cmd.upper()}ED by voice", "#136DEC")
+            return True
+
+        bm_cmd = PredictiveContextSpeechEngine.extract_bookmark_command(text)
+        if bm_cmd and self.on_bookmark_command:
+            self.on_bookmark_command(bm_cmd)
+            return True
+
         jump_target = PredictiveContextSpeechEngine.extract_slide_jump_command(text)
         if jump_target is not None:
-            old_slide = self.slide_tracker.current_slide
-            self.slide_tracker.set_slide(jump_target)
-            if self.os_dispatcher:
-                self.os_dispatcher.execute_jump_to_slide(jump_target, current_slide=old_slide)
-
-            self._ensure_window()
+            if self.on_jump_to_slide:
+                self.on_jump_to_slide(jump_target)
+            if show_window:
+                self._show_window()
+            self._update_slide_badge()
             self._set_status_safe(f"🎯 Jumped to Slide {jump_target}! (Mic still ON)", "#136DEC")
 
             stamp = time_override or time.strftime("%H:%M:%S")
@@ -1005,177 +2156,421 @@ class VoiceStickyNoteManager:
         stamp = time_override or time.strftime("%H:%M:%S")
         win_t = self.os_dispatcher._get_active_window_title() if self.os_dispatcher else ""
         s_num, deck, s_title = self.slide_tracker.get_live_slide_info(win_t)
-        target_s = slide_override if slide_override is not None else s_num
+        self.kb.set_deck_title(deck)
+        target_s = max(1, int(slide_override if slide_override is not None else s_num))
         slide_label = f"Slide {target_s}" if slide_override is not None else f"Slide {s_num}: {s_title}"
 
-        is_imp, tag_label = PredictiveContextSpeechEngine.detect_importance(text)
+        if self._pending_qa_capture:
+            self._pending_qa_capture = False
+            return self.park_question_on_current_slide(text, slide_override=target_s, show_window=show_window)
 
-        note_record = {
-            "time": stamp,
-            "slide_num": target_s,
-            "deck": deck,
-            "slide_title": slide_label,
-            "tag": tag_label,
-            "is_important": is_imp,
-            "text": text
-        }
-        self.structured_notes.append(note_record)
+        low_trigger_only = re.sub(r"[^\w\s]", "", text.lower()).strip()
+        if low_trigger_only in {"save question", "safe question", "save a question", "park question", "park this question", "question for later"}:
+            self._pending_qa_capture = True
+            self._set_status_safe("📌 Listening for question to park...", "#6D28D9")
+            return True
+
+        parked_q = PredictiveContextSpeechEngine.extract_park_qa_command(text)
+        if parked_q:
+            return self.park_question_on_current_slide(parked_q, slide_override=target_s, show_window=show_window)
+
+        if PredictiveContextSpeechEngine.extract_star_slide_command(text):
+            self.toggle_star_current_slide(slide_override=target_s, force_true=True, show_window=show_window)
+            return True
+
+        self.kb.record_spoken_segment(target_s, text, timestamp=stamp)
+        abs_snap = os.path.abspath(snapshot_path) if snapshot_path else None
 
         try:
             with open(VOICE_NOTES_FILE, "a", encoding="utf-8") as f:
-                f.write(f"[{stamp} | {slide_label} | {tag_label}] {text}\n")
+                snap_suffix = f" [Snapshot: {abs_snap}]" if abs_snap else ""
+                f.write(f"[{stamp} | {slide_label}] {text}{snap_suffix}\n")
         except Exception:
             pass
 
-        self._ensure_window()
+        if show_window:
+            self._show_window()
         if self.notes_text_widget is not None and self.notes_text_widget.winfo_exists():
             if self.notes_text_widget.get("1.0", tk.END).strip():
                 self.notes_text_widget.insert(tk.END, "\n\n")
             self.notes_text_widget.insert(tk.END, f"[{stamp} • {slide_label}] ", "header_tag")
-            if is_imp:
-                self.notes_text_widget.insert(tk.END, f" {tag_label} ", "imp_tag")
-                self.notes_text_widget.insert(tk.END, f" {text}")
-            else:
-                self.notes_text_widget.insert(tk.END, f"{text}")
+            self.notes_text_widget.insert(tk.END, text)
+            if abs_snap:
+                self.notes_text_widget.insert(tk.END, f" [📸 {os.path.basename(abs_snap)}]", "cmd_tag")
             self.notes_text_widget.see(tk.END)
-        self._refresh_prediction_chips()
-        self._set_status_safe(f"✓ Saved [{tag_label}] on Slide #{target_s} — Keep speaking!", "#15803D")
+        self._set_status_safe(f"✓ Logged on Slide #{target_s} [{stamp}]", "#15803D")
         return False
 
-    def _build_formatted_markdown_and_html(self):
-        if not self.structured_notes:
+    def _build_formatted_markdown_and_html(self, starred_only=False):
+        all_slides = self.kb.get_all_slides_sorted()
+        if not self.kb.has_any_content():
             return "", ""
-        deck_name = self.structured_notes[-1]["deck"]
-        date_str = time.strftime("%Y-%m-%d %H:%M")
 
-        # [FIXED] Upgraded Markdown Export formatting to be cleaner for Notion/Discord/WhatsApp
-        md_lines = [f"## 📑 {deck_name}", f"**Lecture & Presenter Notes** ({date_str})\n", "---"]
-        for n in self.structured_notes:
-            prefix = f"**[{n['tag']}]**" if n["is_important"] else ""
-            md_lines.append(f"- **{n['slide_title']}** `({n['time']})` {prefix} {n['text']}")
-        md_content = "\n".join(md_lines)
+        deck_name = self.kb.deck_title or "WAVE Presentation"
+        date_str = time.strftime("%Y-%m-%d %H:%M")
+        md_content = self.kb.build_traceable_review_markdown(starred_only=starred_only)
+
+        parked_all = self.kb.get_all_parked_qa()
+        qa_section_html = ""
+        if parked_all:
+            qa_rows = "".join(
+                f'<li style="margin-bottom:6px; font-size:14px; color:#1E293B;">'
+                f'<span style="font-family:Consolas,monospace; font-size:12px; color:#64748B;">[{html_mod.escape(q.timestamp)}]</span> '
+                f'<strong>Slide {q.slide_number}</strong>: '
+                f'{html_mod.escape(q.question_text)}</li>'
+                for q in parked_all
+            )
+            qa_section_html = f"""
+            <div style="background:#F5F3FF; border:1px solid #C4B5FD; border-radius:8px; padding:16px 20px; margin-bottom:20px;">
+                <div style="font-size:15px; font-weight:700; color:#5B21B6; margin-bottom:8px;">📌 Q&A Parking Lot (Chronological)</div>
+                <ul style="margin:0; padding-left:20px;">{qa_rows}</ul>
+            </div>
+            """
 
         cards_html = []
-        for n in self.structured_notes:
-            border_col = "#EF4444" if n["is_important"] else "#136DEC"
-            badge_bg = "#FEE2E2" if n["is_important"] else "#E8F1FD"
-            badge_fg = "#B91C1C" if n["is_important"] else "#136DEC"
-            
-            tag_html = f'<span style="background:{badge_bg}; color:{badge_fg}; padding:3px 8px; border-radius:4px; margin-right:8px; font-size:11px; text-transform:uppercase; letter-spacing:0.5px;">{n["tag"]}</span>' if n["is_important"] else ''
-            
-            cards_html.append(f"""
-            <div style="border-left:4px solid {border_col}; background:#FFFFFF; padding:16px 20px; margin-bottom:16px; border-radius:8px; box-shadow:0 1px 3px rgba(0,0,0,0.1);">
-                <div style="font-size:13px; font-weight:600; color:#64748B; margin-bottom:8px; display:flex; align-items:center;">
-                    {tag_html}
-                    <span>{n['slide_title']} <span style="color:#CBD5E1; margin:0 6px;">|</span> 🕒 {n['time']}</span>
+        for rec in all_slides:
+            if starred_only and not rec.starred:
+                continue
+            border_col = "#DC2626" if rec.starred else "#136DEC"
+            star_time_txt = f" at {html_mod.escape(rec.starred_at)}" if (rec.starred and rec.starred_at) else ""
+            star_badge = (
+                f'<span style="background:#FEE2E2; color:#991B1B; padding:3px 9px; border-radius:4px; '
+                f'margin-right:8px; font-size:11px; font-weight:700;">⭐ Important{star_time_txt}</span>'
+                if rec.starred else ""
+            )
+
+            starred_spoken_box = ""
+            if rec.starred:
+                spoken_items = "".join(
+                    f'<li style="margin-bottom:4px; color:#7F1D1D;"><code>[{html_mod.escape(s.timestamp)}]</code> {html_mod.escape(s.clean_text)}</li>'
+                    for s in rec.segments
+                ) or '<li style="color:#991B1B;">(No spoken lines recorded on this starred slide yet.)</li>'
+                starred_spoken_box = f"""
+                <div style="background:#FEF2F2; border:1px solid #FECACA; border-radius:6px; padding:10px 14px; margin-bottom:12px;">
+                    <div style="font-size:12px; font-weight:700; color:#991B1B; margin-bottom:6px;">⭐ What You Talked About on Starred Slide {rec.slide_number}:</div>
+                    <ul style="margin:0; padding-left:18px; font-size:13px;">{spoken_items}</ul>
                 </div>
-                <div style="font-size:15px; color:#1E293B; line-height:1.6;">{n['text']}</div>
+                """
+
+            timeline_blocks = []
+            for ev in TraceableSlideKnowledgeBase.get_chronological_items_for_slide(rec):
+                ts_esc = html_mod.escape(ev["timestamp"])
+                if ev["kind"] == "speech":
+                    timeline_blocks.append(
+                        f'<div style="margin-bottom:8px; font-size:14px; color:#334155;">'
+                        f'<span style="font-family:Consolas,monospace; font-size:12px; background:#F1F5F9; padding:2px 6px; border-radius:4px; color:#0F172A;">{ts_esc}</span> '
+                        f'{html_mod.escape(ev["text"])}</div>'
+                    )
+                elif ev["kind"] == "qa":
+                    timeline_blocks.append(
+                        f'<div style="background:#F5F3FF; border-left:3px solid #7C3AED; padding:8px 12px; border-radius:4px; margin-bottom:8px; font-size:13px; color:#1E293B;">'
+                        f'<code>[{ts_esc}]</code> <strong style="color:#5B21B6;">📌 PARKED Q&A:</strong> {html_mod.escape(ev["text"])}</div>'
+                    )
+                elif ev["kind"] == "snapshot":
+                    p_str = ev.get("path", "")
+                    img_tag = ""
+                    if p_str and os.path.exists(p_str):
+                        img_uri = "file:///" + p_str.replace("\\", "/")
+                        img_tag = f'<img src="{img_uri}" alt="Slide Image" style="max-width:100%; border-radius:6px; border:1px solid #CBD5E1; margin-top:6px;">'
+                    timeline_blocks.append(
+                        f'<div style="margin-bottom:12px;">'
+                        f'<div style="font-size:12px; color:#475569;">'
+                        f'<code>[{ts_esc}]</code> <strong>📸 Image:</strong> {html_mod.escape(ev["caption"])}</div>'
+                        f'{img_tag}</div>'
+                    )
+
+            cards_html.append(f"""
+            <div style="border-left:5px solid {border_col}; background:#FFFFFF; padding:18px 22px; margin-bottom:18px; border-radius:8px; box-shadow:0 1px 4px rgba(15,23,42,0.08);">
+                <div style="font-size:16px; font-weight:700; color:#0F172A; margin-bottom:12px; display:flex; align-items:center; flex-wrap:wrap;">
+                    <span style="margin-right:10px;">Slide {rec.slide_number}</span>
+                    {star_badge}
+                </div>
+                {starred_spoken_box}
+                <div style="font-size:12px; font-weight:700; color:#475569; text-transform:uppercase; letter-spacing:0.4px; margin-bottom:8px;">Chronological Session Log</div>
+                <div>{''.join(timeline_blocks) if timeline_blocks else '<div style="color:#94A3B8; font-size:13px;">No items recorded on this slide.</div>'}</div>
             </div>
             """)
 
         html_doc = f"""<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>{deck_name} - Shared Notes</title></head>
-<body style="font-family:'Segoe UI',Arial,sans-serif; background:#F8FAFC; padding:32px; max-width:820px; margin:auto;">
-    <h1 style="color:#0F172A; margin-bottom:4px; font-size:24px;">📑 {deck_name}</h1>
-    <p style="color:#64748B; margin-top:0; font-size:14px;">Shared Presentation Notes & Key Takeaways • {date_str}</p>
+<html><head><meta charset="utf-8"><title>{html_mod.escape(deck_name)} — Session Log</title></head>
+<body style="font-family:'Segoe UI',Arial,sans-serif; background:#F8FAFC; padding:32px; max-width:860px; margin:auto;">
+    <h1 style="color:#0F172A; margin-bottom:4px; font-size:24px;">📑 {html_mod.escape(deck_name)}</h1>
+    <p style="color:#64748B; margin-top:0; font-size:14px;">Chronological Slide Log, Starred Slides & Q&A Parking Lot • {html_mod.escape(date_str)}</p>
     <hr style="border:none; border-top:1px solid #E2E8F0; margin:24px 0;">
+    {qa_section_html}
     {''.join(cards_html)}
 </body></html>"""
 
-        with open(SHARED_HANDOUT_MD, "w", encoding="utf-8") as f:
-            f.write(md_content)
-        with open(SHARED_HANDOUT_HTML, "w", encoding="utf-8") as f:
-            f.write(html_doc)
+        try:
+            with open(SHARED_HANDOUT_MD, "w", encoding="utf-8") as f:
+                f.write(md_content)
+            with open(SHARED_HANDOUT_HTML, "w", encoding="utf-8") as f:
+                f.write(html_doc)
+        except Exception as e:
+            print(f"[WARN] Export file write skipped: {e}")
 
         return md_content, html_doc
 
-    def open_share_dialog(self):
-        if not self.structured_notes:
-            messagebox.showinfo("WAVE Share Notes", "Record or type at least one note first before sharing!")
+    def _export_pdf_handout(self, pdf_path: str, starred_only: bool = False):
+        pages: list[Image.Image] = []
+        page_w, page_h = 1240, 1754
+        margin = 64
+
+        def _new_page():
+            img = Image.new("RGB", (page_w, page_h), "#F8FAFC")
+            draw = ImageDraw.Draw(img)
+            draw.rectangle([0, 0, page_w, 90], fill="#0F172A")
+            draw.text((margin, 32), f"WAVE Session Log — {self.kb.deck_title}", fill="#FFFFFF")
+            return img, draw, 118
+
+        img, draw, y = _new_page()
+
+        def _ensure_space(needed_h: int):
+            nonlocal img, draw, y
+            if y + needed_h > page_h - margin:
+                pages.append(img)
+                img, draw, y = _new_page()
+
+        for rec in self.kb.get_all_slides_sorted():
+            if starred_only and not rec.starred:
+                continue
+            _ensure_space(120)
+            tag = f"Slide {rec.slide_number}" + ("  [STARRED]" if rec.starred else "")
+            draw.text((margin, y), tag, fill="#DC2626" if rec.starred else "#136DEC")
+            y += 28
+
+            for ev in TraceableSlideKnowledgeBase.get_chronological_items_for_slide(rec):
+                if ev["kind"] == "speech":
+                    _ensure_space(34)
+                    draw.text((margin + 12, y), f"[{ev['timestamp']}] {ev['text']}", fill="#1E293B")
+                    y += 26
+                elif ev["kind"] == "qa":
+                    _ensure_space(34)
+                    draw.text((margin + 12, y), f"[{ev['timestamp']}] PARKED Q&A: {ev['text']}", fill="#5B21B6")
+                    y += 26
+                elif ev["kind"] == "snapshot":
+                    _ensure_space(34)
+                    draw.text((margin + 12, y), f"[{ev['timestamp']}] {ev['caption']}", fill="#15803D")
+                    y += 24
+                    p_str = ev.get("path", "")
+                    if p_str and os.path.exists(p_str):
+                        try:
+                            snap_img = Image.open(p_str).convert("RGB")
+                            max_w = page_w - 2 * margin - 24
+                            max_h = 420
+                            snap_img.thumbnail((max_w, max_h), Image.Resampling.LANCZOS)
+                            _ensure_space(snap_img.height + 18)
+                            img.paste(snap_img, (margin + 12, y))
+                            y += snap_img.height + 16
+                        except Exception:
+                            pass
+            y += 18
+
+        pages.append(img)
+        first_page, rest_pages = pages[0], pages[1:]
+        first_page.save(pdf_path, "PDF", resolution=150.0, save_all=True, append_images=rest_pages)
+
+    def _render_formatted_preview(self, text_widget, starred_only=False):
+        self._build_formatted_markdown_and_html(starred_only=starred_only)
+        all_slides = self.kb.get_all_slides_sorted()
+        parked_all = self.kb.get_all_parked_qa()
+
+        text_widget.configure(state="normal")
+        text_widget.delete("1.0", tk.END)
+
+        text_widget.insert(tk.END, f"{self.kb.deck_title}\n", "doc_title")
+        text_widget.insert(tk.END, f"Session: {self.kb.session_id}\n\n", "doc_sub")
+
+        if parked_all:
+            text_widget.insert(tk.END, "📌 Q&A Parking Lot (Chronological):\n", "qa_head")
+            for q in parked_all:
+                text_widget.insert(tk.END, f"  • [{q.timestamp}] Slide {q.slide_number}: {q.question_text}\n", "bullet_txt")
+            text_widget.insert(tk.END, "\n")
+
+        shown_any = False
+        for rec in all_slides:
+            if starred_only and not rec.starred:
+                continue
+            shown_any = True
+            header_line = f"Slide {rec.slide_number}"
+            if rec.starred:
+                t_part = f" @ {rec.starred_at}" if rec.starred_at else ""
+                header_line += f"  [⭐ Important{t_part}]"
+            text_widget.insert(tk.END, header_line + "\n", "slide_head" if not rec.starred else "star_head")
+
+            if rec.starred and rec.segments:
+                text_widget.insert(tk.END, "  ⭐ Talked about on this slide:\n", "star_head")
+                for s in rec.segments:
+                    text_widget.insert(tk.END, f"    - [{s.timestamp}] {s.clean_text}\n", "log_txt")
+
+            timeline = TraceableSlideKnowledgeBase.get_chronological_items_for_slide(rec)
+            if timeline:
+                for ev in timeline:
+                    if ev["kind"] == "speech":
+                        text_widget.insert(tk.END, f"  [{ev['timestamp']}] ", "time_tag")
+                        text_widget.insert(tk.END, f"{ev['text']}\n", "log_txt")
+                    elif ev["kind"] == "qa":
+                        text_widget.insert(tk.END, f"  [{ev['timestamp']}] 📌 PARKED Q&A: {ev['text']}\n", "qa_head")
+                    elif ev["kind"] == "snapshot":
+                        text_widget.insert(
+                            tk.END,
+                            f"  [{ev['timestamp']}] 📸 {ev['caption']}\n",
+                            "snap_txt"
+                        )
+            else:
+                text_widget.insert(tk.END, "  (No items recorded on this slide)\n", "muted_txt")
+            text_widget.insert(tk.END, "\n")
+
+        if not shown_any:
+            text_widget.insert(tk.END, "No matching slides to display for this filter.\n", "muted_txt")
+
+        text_widget.configure(state="disabled")
+
+    def open_share_dialog(self, default_starred_only=False):
+        if not self.kb.has_any_content():
+            messagebox.showinfo("WAVE Review & Share", "Record, star, park a question, or type slide notes first!")
             return
 
-        md_content, _ = self._build_formatted_markdown_and_html()
-        self.root.clipboard_clear()
-        self.root.clipboard_append(md_content)
+        starred_only_var = tk.BooleanVar(value=bool(default_starred_only))
 
         modal = tk.Toplevel(self.root)
-        modal.title("Share Presentation Notes with Audience")
-        modal.geometry("540x430")
+        modal.title("Traceable Session Review & Share")
+        modal.geometry("620x500")
         modal.configure(bg="#FFFFFF")
-        modal.attributes("-topmost", True)
+        modal.lift()
+        modal.focus_force()
 
         tk.Label(
-            modal, text="📤 Export & Share Presentation Notes",
-            font=("Segoe UI", 14, "bold"), fg="#0F172A", bg="#FFFFFF", pady=12
+            modal, text="📤 Chronological Session Review & Export",
+            font=("Segoe UI", 14, "bold"), fg="#0F172A", bg="#FFFFFF", pady=10
         ).pack()
 
-        # [FIXED] Cleaned up wording to look more professional
-        tk.Label(
-            modal, text="✓ Markdown copied to clipboard! Ready to paste into Teams, Slack, or WhatsApp.",
-            font=("Segoe UI", 9, "bold"), fg="#15803D", bg="#DCFCE7", padx=12, pady=6
-        ).pack(fill="x", padx=20, pady=(0, 10))
+        top_ctrl = tk.Frame(modal, bg="#F8FAFC", padx=14, pady=6)
+        top_ctrl.pack(fill="x", padx=20, pady=(0, 8))
+
+        filter_cb = tk.Checkbutton(
+            top_ctrl, text="Show Starred Slides Only",
+            variable=starred_only_var, bg="#F8FAFC", fg="#0F172A",
+            font=("Segoe UI", 9, "bold")
+        )
+        filter_cb.pack(side="left")
+
+        banner_lbl = tk.Label(
+            top_ctrl, text="✓ Sorted by time",
+            font=("Segoe UI", 8, "bold"), fg="#15803D", bg="#DCFCE7", padx=8, pady=3
+        )
+        banner_lbl.pack(side="right")
 
         preview_box = tk.Text(
             modal, font=("Segoe UI", 9), bg="#F8FAFC", fg="#1E293B",
-            wrap="word", height=11, highlightthickness=1, highlightbackground="#CBD5E1", padx=10, pady=8
+            wrap="word", height=14, highlightthickness=1, highlightbackground="#CBD5E1", padx=12, pady=10
         )
-        preview_box.pack(fill="both", expand=True, padx=20, pady=(0, 12))
-        preview_box.insert("1.0", md_content)
-        preview_box.configure(state="disabled")
+        preview_box.pack(fill="both", expand=True, padx=20, pady=(0, 10))
+        preview_box.tag_configure("doc_title", font=("Segoe UI", 12, "bold"), foreground="#0F172A")
+        preview_box.tag_configure("doc_sub", font=("Segoe UI", 8), foreground="#64748B")
+        preview_box.tag_configure("qa_head", font=("Segoe UI", 9, "bold"), foreground="#5B21B6")
+        preview_box.tag_configure("slide_head", font=("Segoe UI", 10, "bold"), foreground="#136DEC")
+        preview_box.tag_configure("star_head", font=("Segoe UI", 10, "bold"), foreground="#B91C1C", background="#FEE2E2")
+        preview_box.tag_configure("bullet_txt", font=("Segoe UI", 9, "bold"), foreground="#0F172A")
+        preview_box.tag_configure("time_tag", font=("Consolas", 8, "bold"), foreground="#1E40AF")
+        preview_box.tag_configure("log_txt", font=("Segoe UI", 9), foreground="#334155")
+        preview_box.tag_configure("snap_txt", font=("Segoe UI", 8, "bold"), foreground="#15803D")
+        preview_box.tag_configure("muted_txt", font=("Segoe UI", 8, "italic"), foreground="#94A3B8")
+
+        def _refresh_preview(*_):
+            self._render_formatted_preview(preview_box, starred_only=starred_only_var.get())
+
+        starred_only_var.trace_add("write", _refresh_preview)
+        _refresh_preview()
 
         btn_row = tk.Frame(modal, bg="#FFFFFF", pady=10)
         btn_row.pack(fill="x", padx=20)
 
-        def _copy_again():
-            self.root.clipboard_clear()
-            self.root.clipboard_append(md_content)
-            messagebox.showinfo("Copied!", "Notes copied to clipboard — press Ctrl+V in Teams/WhatsApp/Classroom!", parent=modal)
+        def _copy_summary():
+            md_txt, _ = self._build_formatted_markdown_and_html(starred_only=starred_only_var.get())
+            try:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(md_txt)
+                banner_lbl.configure(text="✓ Copied to clipboard")
+            except Exception:
+                pass
 
-        def _save_file_as():
-            save_p = filedialog.asksaveasfilename(
-                parent=modal,
-                defaultextension=".html",
-                filetypes=[("Shareable HTML Handout", "*.html"), ("Markdown Study Guide", "*.md")],
-                initialfile="WAVE_Lecture_Handout.html"
-            )
+        def _save_html_or_md():
+            md_txt, html_txt = self._build_formatted_markdown_and_html(starred_only=starred_only_var.get())
+            was_topmost = bool(self.note_win and self.note_win.winfo_exists() and self.note_win.attributes("-topmost"))
+            if was_topmost:
+                self.note_win.attributes("-topmost", False)
+            modal.attributes("-topmost", False)
+            try:
+                save_p = filedialog.asksaveasfilename(
+                    parent=modal,
+                    defaultextension=".html",
+                    filetypes=[
+                        ("HTML Study Handout", "*.html"),
+                        ("PDF Handout", "*.pdf"),
+                        ("Markdown Notes", "*.md"),
+                    ],
+                    initialfile="WAVE_Session_Log.html"
+                )
+            finally:
+                modal.attributes("-topmost", True)
+                if was_topmost and self.note_win and self.note_win.winfo_exists():
+                    self.note_win.attributes("-topmost", True)
+
             if save_p:
-                src_p = SHARED_HANDOUT_MD if save_p.endswith(".md") else SHARED_HANDOUT_HTML
-                with open(src_p, "r", encoding="utf-8") as rf, open(save_p, "w", encoding="utf-8") as wf:
-                    wf.write(rf.read())
-                messagebox.showinfo("Saved!", f"Shareable file saved to:\n{save_p}\n\nYou can now attach or upload this file!", parent=modal)
+                low_p = save_p.lower()
+                if low_p.endswith(".pdf"):
+                    self._export_pdf_handout(save_p, starred_only=starred_only_var.get())
+                elif low_p.endswith(".md"):
+                    with open(save_p, "w", encoding="utf-8") as wf:
+                        wf.write(md_txt)
+                else:
+                    with open(save_p, "w", encoding="utf-8") as wf:
+                        wf.write(html_txt)
+                banner_lbl.configure(text=f"✓ Saved {os.path.basename(save_p)}")
 
-        def _open_browser():
-            webbrowser.open(os.path.abspath(SHARED_HANDOUT_HTML))
+        def _open_in_browser():
+            self._build_formatted_markdown_and_html(starred_only=starred_only_var.get())
+            target_file = os.path.abspath(SHARED_HANDOUT_HTML)
+            if os.path.exists(target_file):
+                try:
+                    os.startfile(target_file) if os.name == "nt" else webbrowser.open("file://" + target_file)
+                except Exception:
+                    webbrowser.open("file://" + target_file)
+                banner_lbl.configure(text="✓ Opened in browser")
 
         tk.Button(
-            btn_row, text="📋 Copy Text for Chat", font=("Segoe UI", 9, "bold"),
-            bg="#136DEC", fg="#FFFFFF", relief="flat", padx=12, pady=6, cursor="hand2", command=_copy_again
+            btn_row, text="📋 Copy Summary", font=("Segoe UI", 9, "bold"),
+            bg="#136DEC", fg="#FFFFFF", relief="flat", padx=12, pady=6, cursor="hand2", command=_copy_summary
         ).pack(side="left", padx=(0, 8))
 
         tk.Button(
-            btn_row, text="💾 Save File (.html / .md)", font=("Segoe UI", 9, "bold"),
-            bg="#10B981", fg="#FFFFFF", relief="flat", padx=12, pady=6, cursor="hand2", command=_save_file_as
+            btn_row, text="💾 Save HTML / PDF / MD", font=("Segoe UI", 9, "bold"),
+            bg="#10B981", fg="#FFFFFF", relief="flat", padx=12, pady=6, cursor="hand2", command=_save_html_or_md
         ).pack(side="left", padx=(0, 8))
 
         tk.Button(
-            btn_row, text="🌐 Browser / PDF", font=("Segoe UI", 9, "bold"),
-            bg="#F1F5F9", fg="#334155", relief="flat", padx=12, pady=6, cursor="hand2", command=_open_browser
+            btn_row, text="🌐 Open in Browser", font=("Segoe UI", 9, "bold"),
+            bg="#F1F5F9", fg="#334155", relief="flat", padx=12, pady=6, cursor="hand2", command=_open_in_browser
         ).pack(side="left")
 
-    def toggle_continuous_listening(self, on_phrase_callback=None):
+    def toggle_continuous_listening(self, on_phrase_callback=None, show_window=False):
         if self.is_listening:
             self.stop_continuous_listening()
             return False
         else:
-            self.start_continuous_listening(on_phrase_callback)
+            self.start_continuous_listening(on_phrase_callback, show_window=show_window)
             return True
 
-    def start_continuous_listening(self, on_phrase_callback=None):
+    def start_continuous_listening(self, on_phrase_callback=None, show_window=False):
         if self.is_listening:
             return
+        self._ensure_transcription_worker()
+        self._on_phrase_callback = on_phrase_callback
         self.is_listening = True
-        self._ensure_window()
-        if self.toggle_rec_btn is not None:
+        if show_window:
+            self._show_window()
+        if self.toggle_rec_btn is not None and self.toggle_rec_btn.winfo_exists():
             self.toggle_rec_btn.configure(text=" ⏹ Stop Mic ", bg="#DC2626")
         self._set_status_safe("🔴 Opening microphone...", "#DC2626")
         if self.on_state_change:
@@ -1189,17 +2584,18 @@ class VoiceStickyNoteManager:
 
     def stop_continuous_listening(self):
         self.is_listening = False
+        self._pending_qa_capture = False
         if self.note_win is not None and self.note_win.winfo_exists():
-            if self.toggle_rec_btn is not None:
+            if self.toggle_rec_btn is not None and self.toggle_rec_btn.winfo_exists():
                 self.toggle_rec_btn.configure(text=" 🎙️ Start Mic ", bg="#16A34A")
-            self._set_status_safe("✓ Mic Stopped — Click '📤 Share' to send notes.", "#15803D")
+            self._set_status_safe("✓ Mic Stopped — Click 'Review & Share' to export.", "#15803D")
         if self.on_state_change:
             self.on_state_change(False)
 
     def _resolve_default_mic(self):
         if not HAS_SPEECH_RECOG:
             return None, "SpeechRecognition not installed"
-        
+
         try:
             import pyaudio
         except ImportError:
@@ -1224,11 +2620,19 @@ class VoiceStickyNoteManager:
             if self.whisper_model is not None:
                 raw_bytes = audio_data.get_raw_data(convert_rate=16000, convert_width=2)
                 audio_np = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32) / 32768.0
-                if audio_np.size > 0 and float(np.sqrt(np.mean(audio_np ** 2))) >= 0.003:
+                rms_level = float(np.sqrt(np.mean(audio_np ** 2))) if audio_np.size > 0 else 0.0
+                if rms_level >= 0.0040:
+                    prompt_str = "Live presentation speech and commands: focus, zoom 200, bookmark slide, return slide, save question, show questions."
                     segments, _ = self.whisper_model.transcribe(
-                        audio_np, beam_size=2, language="en", vad_filter=True,
-                        condition_on_previous_text=True,
-                        initial_prompt="Important note, remember this, slide navigation, gesture control, exam question. WAVE presentation, MediaPipe, OpenCV, PyTorch."
+                        audio_np,
+                        beam_size=5,
+                        best_of=5,
+                        temperature=0.0,
+                        language="en",
+                        vad_filter=True,
+                        vad_parameters=dict(min_silence_duration_ms=450),
+                        condition_on_previous_text=False,
+                        initial_prompt=prompt_str,
                     )
                     joined = " ".join(seg.text.strip() for seg in segments if seg.text).strip()
                     polished_text, new_last = PredictiveContextSpeechEngine.polish_sentence(joined)
@@ -1249,32 +2653,39 @@ class VoiceStickyNoteManager:
 
         if polished_text:
             def _write():
-                self.add_note_entry(polished_text, slide_override=s_num, time_override=stamp)
+                self.add_note_entry(polished_text, slide_override=s_num, time_override=stamp, show_window=False)
                 if on_phrase_callback:
                     on_phrase_callback(polished_text)
-            self.root.after(0, _write)
+            try:
+                self.root.after(0, _write)
+            except Exception:
+                pass
 
     def _pure_in_memory_voice_loop(self, on_phrase_callback):
         mic, mic_label = self._resolve_default_mic()
         if mic is None:
             if mic_label == "MISSING_PYAUDIO":
-                self.root.after(0, lambda: messagebox.showerror(
-                    "Missing PyAudio Dependency",
-                    "To use the Voice Assistant, you must install the PyAudio library.\n\n"
-                    "Open Command Prompt or PowerShell and run:\n\n"
-                    "pip install pyaudio\n\n"
-                    "(If that fails, you may need to run 'pip install pipwin' followed by 'pipwin install pyaudio')"
-                ))
+                try:
+                    self.root.after(0, lambda: messagebox.showerror(
+                        "Missing PyAudio Dependency",
+                        "To use the Voice Assistant, install PyAudio:\n\npip install pyaudio"
+                    ))
+                except Exception:
+                    pass
             self._set_status_safe(f"⚠️ {mic_label}", "#DC2626")
             self.is_listening = False
-            self.root.after(0, self.stop_continuous_listening)
+            try:
+                self.root.after(0, self.stop_continuous_listening)
+            except Exception:
+                pass
             return
 
         r = sr.Recognizer()
-        r.energy_threshold = 200 
-        r.dynamic_energy_threshold = True 
-        r.pause_threshold = 0.8
-        r.non_speaking_duration = 0.5
+        r.energy_threshold = 200
+        r.dynamic_energy_threshold = True
+        r.dynamic_energy_adjustment_damping = 0.15
+        r.pause_threshold = 1.00
+        r.non_speaking_duration = 0.45
 
         stream_opened = threading.Event()
         open_error = [None]
@@ -1282,28 +2693,35 @@ class VoiceStickyNoteManager:
         def _enter_mic():
             try:
                 with mic as source:
+                    r.adjust_for_ambient_noise(source, duration=0.45)
                     stream_opened.set()
-                    self._set_status_safe(f"🔴 LISTENING ({mic_label}) — Speak freely!", "#DC2626")
+                    self._set_status_safe(f"🔴 CONTINUOUS MIC ON ({mic_label}) — Speak freely!", "#DC2626")
                     while self.is_listening:
                         win_t = self.os_dispatcher._get_active_window_title() if self.os_dispatcher else ""
                         s_num, deck, s_title = self.slide_tracker.get_live_slide_info(win_t)
                         stamp = time.strftime("%H:%M:%S")
                         try:
-                            audio_data = r.listen(source, timeout=1.0, phrase_time_limit=16.0)
+                            audio_data = r.listen(source, timeout=0.8, phrase_time_limit=28.0)
                             if not self.is_listening:
                                 break
-                            self._set_status_safe(f"⚡ Transcribing Slide #{s_num} note...", "#136DEC")
-                            threading.Thread(
-                                target=self._process_in_memory_audio,
-                                args=(audio_data, s_num, deck, s_title, stamp, on_phrase_callback),
-                                daemon=True
-                            ).start()
+                            q_size = self._audio_queue.qsize()
+                            self._set_status_safe(f"⚡ Logging Slide #{s_num} ({q_size + 1} queued)...", "#136DEC")
+                            try:
+                                self._audio_queue.put_nowait((audio_data, s_num, deck, s_title, stamp, on_phrase_callback))
+                            except queue.Full:
+                                try:
+                                    self._audio_queue.get_nowait()
+                                    self._audio_queue.task_done()
+                                except Exception:
+                                    pass
+                                self._audio_queue.put_nowait((audio_data, s_num, deck, s_title, stamp, on_phrase_callback))
                         except sr.WaitTimeoutError:
-                            self._set_status_safe(f"🔴 LISTENING (Slide #{s_num}) — Speak notes or 'Jump to slide 10'", "#DC2626")
+                            if self._audio_queue.empty():
+                                self._set_status_safe(f"🔴 CONTINUOUS MIC ON (Slide #{s_num}) — Speak freely!", "#DC2626")
                             continue
                         except Exception as inner_err:
                             self._set_status_safe(f"⚠️ Retry: {str(inner_err)[:35]}", "#D97706")
-                            time.sleep(0.15)
+                            time.sleep(0.10)
                             continue
             except Exception as exc:
                 open_error[0] = exc
@@ -1315,23 +2733,32 @@ class VoiceStickyNoteManager:
         if not stream_opened.wait(timeout=4.0):
             self._set_status_safe("⚠️ Mic timed out — Check Windows privacy settings", "#DC2626")
             self.is_listening = False
-            self.root.after(0, self.stop_continuous_listening)
+            try:
+                self.root.after(0, self.stop_continuous_listening)
+            except Exception:
+                pass
             return
 
         if open_error[0] is not None:
             self._set_status_safe(f"⚠️ Mic error: {str(open_error[0])[:40]}", "#DC2626")
             self.is_listening = False
-            self.root.after(0, self.stop_continuous_listening)
+            try:
+                self.root.after(0, self.stop_continuous_listening)
+            except Exception:
+                pass
             return
 
         mic_thread.join()
         if self.is_listening:
             self.is_listening = False
-            self.root.after(0, self.stop_continuous_listening)
+            try:
+                self.root.after(0, self.stop_continuous_listening)
+            except Exception:
+                pass
 
 
 # ==============================================================================
-# 2. MODULAR INTEGRATION INTERFACE (SHARED CONFIG & IPC STATE MANAGER)
+# 2. SHARED CONFIG & IPC STATE MANAGER SECTION
 # ==============================================================================
 class IPCConfigManager:
     DEFAULT_ROI = [0.16, 0.10, 0.84, 0.90]
@@ -1347,13 +2774,14 @@ class IPCConfigManager:
         "show_skeleton_overlay": True,
         "enable_roi_optional": False,
         "roi_bounds": [0.16, 0.10, 0.84, 0.90],
-        "swipe_cooldown": 0.55,
-        "zoom_sensitivity": 0.042,
+        "swipe_cooldown": 0.85,
+        "zoom_sensitivity": 0.026,
         "enable_zoom_optional": True,
+        "zoom_unlocked": False,
         "enable_air_draw": True,
         "enable_voice_notes": True,
         "enable_slideshow_launch": True,
-        "enable_blackout_fist": True,
+        "spotlight_enabled": False,
         "active_tab": "live",
         "gesture_mappings": {
             "Right Swipe": "Right Arrow",
@@ -1381,7 +2809,7 @@ class IPCConfigManager:
             self.save(self.DEFAULT_CONFIG.copy())
             return self.DEFAULT_CONFIG.copy()
         try:
-            with open(self.filepath, "r") as f:
+            with open(self.filepath, "r", encoding="utf-8") as f:
                 data = json.load(f)
             merged = self.DEFAULT_CONFIG.copy()
             merged.update(data)
@@ -1409,8 +2837,12 @@ class IPCConfigManager:
         if cfg is not None:
             self.state = cfg
         try:
-            with open(self.filepath, "w") as f:
+            p = Path(self.filepath)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_suffix(".tmp")
+            with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(self.state, f, indent=4)
+            os.replace(tmp, p)
             self.last_sync_time = time.time()
         except Exception as e:
             print(f"[WARN] IPC Config Save Error: {e}")
@@ -1422,8 +2854,9 @@ class IPCConfigManager:
         return self.state
 
 
+
 # ==============================================================================
-# 3. UNIVERSAL PLATFORM-ADAPTIVE OS HARDWARE ABSTRACTION LAYER
+# 3. OS KEYBOARD & SLIDE DISPATCHER SECTION
 # ==============================================================================
 class OSActionDispatcher:
     def __init__(self):
@@ -1431,177 +2864,344 @@ class OSActionDispatcher:
         self.mouse = MouseController()
         self.last_emulated_time = 0.0
         self.slideshow_active = False
+        self.zoom_percent = 100
+        self.current_platform = "generic_web"
+        self.current_window_title = ""
+        self._last_platform_poll = 0.0
+
+    @staticmethod
+    def _get_active_window_title_and_hwnd():
+        if os.name != "nt":
+            return None, ""
+        try:
+            user32 = ctypes.windll.user32
+            hwnd = user32.GetForegroundWindow()
+            if not hwnd:
+                return None, ""
+            length = user32.GetWindowTextLengthW(hwnd)
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            return hwnd, buf.value
+        except Exception:
+            return None, ""
 
     @staticmethod
     def _get_active_window_title():
-        if os.name != "nt":
-            return ""
-        try:
-            hwnd = ctypes.windll.user32.GetForegroundWindow()
-            length = ctypes.windll.user32.GetWindowTextLengthW(hwnd)
-            buf = ctypes.create_unicode_buffer(length + 1)
-            ctypes.windll.user32.GetWindowTextW(hwnd, buf, length + 1)
-            return buf.value
-        except Exception:
-            return ""
+        _, title = OSActionDispatcher._get_active_window_title_and_hwnd()
+        return title
 
-    @staticmethod
-    def detect_presentation_platform(win_title=""):
+    @classmethod
+    def detect_presentation_platform(cls, win_title=""):
         t = (win_title or "").lower()
+
+        if not t:
+            return "generic_web"
+
+        # 1. ALWAYS detect Canva first if it's explicitly in the title
         if "canva" in t:
             return "canva"
-        if "figma" in t:
-            return "figma"
-        if "keynote" in t:
-            return "keynote"
-        if "google slides" in t or re.search(r"-\s*slides\b", t) or "slides.com" in t:
-            return "google_slides"
-        if any(k in t for k in ("pitch", "prezi", "zoho show")):
-            return "web_slides"
+
+        # 2. Check if this is running inside a Web Browser
+        is_browser = any(b in t for b in ("chrome", "edge", "firefox", "brave", "opera", "safari"))
+        
+        if is_browser:
+            if ".pdf" in t:
+                return "pdf"
+            if "figma" in t:
+                return "figma"
+            
+            # CRITICAL FIX: If a browser tab says .pptx, it is NOT desktop PowerPoint.
+            # It is Google Slides / Office Web. We MUST treat it as google_slides so it sends Ctrl+Shift+F5.
+            if any(k in t for k in (".pptx", ".ppt", "powerpoint", "google slides", "slides.com")) or re.search(r"-\s*slides\b", t):
+                return "google_slides"
+            
+            # If it's a browser tab but none of the above match, it's almost certainly Canva or another web presentation.
+            # (Fixes Canva tabs named e.g., "Fruit Vision - Presentation - Google Chrome")
+            return "canva"
+
+        # 3. If NOT a browser, check for Native Desktop Applications
         if any(k in t for k in ("powerpoint", ".pptx", ".ppt")):
             return "powerpoint"
+        if "keynote" in t:
+            return "keynote"
+        if "figma" in t:
+            return "figma"
+        if any(k in t for k in ("pitch", "prezi", "zoho show")):
+            return "web_slides"
         if any(k in t for k in ("wps", "impress", ".odp", "onlyoffice")):
             return "impress"
         if ".pdf" in t or any(k in t for k in ("adobe acrobat", "foxit", "sumatrapdf")):
             return "pdf"
+
         return "generic_web"
 
-    @staticmethod
-    def _focus_presentation_window():
+    def refresh_active_platform(self, min_interval=0.25):
+        """Continuously reads foreground and open presentation window titles."""
+        now = time.perf_counter()
+        if (now - self._last_platform_poll) < min_interval and self.current_window_title:
+            return self.current_platform, self.current_window_title
+        self._last_platform_poll = now
+
+        fg_title = self._get_active_window_title()
+        _, pres_title = SlideContextTracker.find_open_presentation_window()
+
+        fg_plat = self.detect_presentation_platform(fg_title)
+        pres_plat = self.detect_presentation_platform(pres_title)
+
+        if pres_plat == "canva" or fg_plat == "canva":
+            self.current_window_title = pres_title if pres_plat == "canva" else fg_title
+            self.current_platform = "canva"
+        elif pres_title and fg_plat == "generic_web" and not any(
+            k in (fg_title or "").lower()
+            for k in SlideContextTracker.IGNORE_KEYWORDS
+        ):
+            self.current_window_title = pres_title
+            self.current_platform = pres_plat
+        elif fg_title:
+            self.current_window_title = fg_title
+            self.current_platform = (
+                fg_plat if fg_plat != "generic_web" or not pres_title
+                else pres_plat
+            )
+        elif pres_title:
+            self.current_window_title = pres_title
+            self.current_platform = pres_plat
+
+        return self.current_platform, self.current_window_title
+
+    def _focus_presentation_window(self):
         if os.name != "nt":
-            return ""
+            plat, title = self.refresh_active_platform(min_interval=0.0)
+            return title, plat
+
         try:
-            hwnd, title = SlideContextTracker.find_open_presentation_window()
-            if hwnd:
+            fg_hwnd, fg_title = self._get_active_window_title_and_hwnd()
+            fg_plat = self.detect_presentation_platform(fg_title)
+            pres_hwnd, pres_title = SlideContextTracker.find_open_presentation_window()
+
+            if pres_hwnd and fg_hwnd != pres_hwnd and fg_plat == "generic_web":
                 user32 = ctypes.windll.user32
-                user32.ShowWindow(hwnd, 9)
-                user32.SetForegroundWindow(hwnd)
-                time.sleep(0.06)
-                return title
+                if user32.IsIconic(pres_hwnd):
+                    user32.ShowWindow(pres_hwnd, 9)
+                user32.SetForegroundWindow(pres_hwnd)
+                time.sleep(0.08)
+                fg_hwnd, fg_title = self._get_active_window_title_and_hwnd()
+                fg_plat = self.detect_presentation_platform(fg_title)
+
+            chosen_title = fg_title if fg_plat != "generic_web" else (pres_title or fg_title or "")
+            plat = fg_plat if fg_plat != "generic_web" else self.detect_presentation_platform(chosen_title)
+            
+            # Lock Canva context so it doesn't break when you click away
+            if plat == "generic_web" and self.current_platform == "canva":
+                plat = "canva"
+                
+            self.current_platform = plat
+            self.current_window_title = chosen_title
+            return chosen_title, plat
         except Exception:
             pass
-        return OSActionDispatcher._get_active_window_title()
 
-    def _async_zoom_worker(self, steps, ticks):
+        plat, title = self.refresh_active_platform(min_interval=0.0)
+        return title, plat
+
+    # --------------------------------------------------------------------------
+    # ZOOM CONTROLS
+    # --------------------------------------------------------------------------
+
+    def _async_zoom_worker(self, steps, ticks, reset_100=False):
         try:
             self.last_emulated_time = time.time()
+            self._focus_presentation_window()
+
             if HAS_PYAUTOGUI:
                 pyautogui.keyDown('ctrl')
                 try:
-                    scroll_units = 120 * steps if ticks > 0 else -120 * steps
-                    pyautogui.scroll(scroll_units)
-                    key_sym = '+' if ticks > 0 else '-'
-                    for _ in range(steps):
-                        pyautogui.press(key_sym)
+                    if reset_100:
+                        pyautogui.press('0')
+                    else:
+                        scroll_units = 120 * steps if ticks > 0 else -120 * steps
+                        pyautogui.scroll(scroll_units)
+                        key_sym = '+' if ticks > 0 else '-'
+                        for _ in range(steps):
+                            pyautogui.press(key_sym)
                 finally:
                     pyautogui.keyUp('ctrl')
             else:
                 with self.keyboard.pressed(Key.ctrl):
-                    self.mouse.scroll(0, steps if ticks > 0 else -steps)
-                    key_char = '=' if ticks > 0 else '-'
-                    for _ in range(steps):
-                        self.keyboard.press(key_char)
-                        self.keyboard.release(key_char)
+                    if reset_100:
+                        self.keyboard.press('0')
+                        self.keyboard.release('0')
+                    else:
+                        self.mouse.scroll(0, steps if ticks > 0 else -steps)
+                        key_char = '=' if ticks > 0 else '-'
+                        for _ in range(steps):
+                            self.keyboard.press(key_char)
+                            self.keyboard.release(key_char)
+
             self.last_emulated_time = time.time()
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[ZOOM] Error: {e}")
 
     def execute_zoom(self, ticks):
         if ticks == 0:
             return "None"
-        steps = min(abs(int(ticks)), 3)
+        steps = min(abs(int(ticks)), 4)
+        self.zoom_percent = int(np.clip(self.zoom_percent + (25 * int(ticks)), 50, 300))
         self.last_emulated_time = time.time()
-        threading.Thread(target=self._async_zoom_worker, args=(steps, ticks), daemon=True).start()
+        threading.Thread(target=self._async_zoom_worker, args=(steps, ticks, False), daemon=True).start()
         return "Ctrl + Plus (Zoom In)" if ticks > 0 else "Ctrl + Minus (Zoom Out)"
+
+    def execute_zoom_percent(self, target_percent: int):
+        target = int(np.clip(target_percent, 50, 300))
+        self.last_emulated_time = time.time()
+        if target == 100:
+            self.zoom_percent = 100
+            threading.Thread(target=self._async_zoom_worker, args=(0, 0, True), daemon=True).start()
+            return "Reset Zoom to 100% (Ctrl+0)"
+        diff_steps = int(round((target - self.zoom_percent) / 25.0))
+        self.zoom_percent = target
+        if diff_steps != 0:
+            threading.Thread(target=self._async_zoom_worker, args=(min(abs(diff_steps), 8), 1 if diff_steps > 0 else -1, False), daemon=True).start()
+        return f"Zoom to {target}%"
+
+    # --------------------------------------------------------------------------
+    # SLIDESHOW CONTROLS - PER-PLATFORM SHORTCUTS
+    # --------------------------------------------------------------------------
 
     def _async_toggle_slideshow_worker(self, enter_mode):
         try:
             self.last_emulated_time = time.time()
-            win_title = self._focus_presentation_window()
-            platform = self.detect_presentation_platform(win_title)
+            _, platform = self._focus_presentation_window()
+            time.sleep(0.1)  # Brief pause to ensure focus has landed
 
             if enter_mode:
                 if platform == "google_slides":
-                    with self.keyboard.pressed(Key.ctrl):
-                        self.keyboard.press(Key.f5)
-                        self.keyboard.release(Key.f5)
+                    if sys.platform == "darwin":
+                        if HAS_PYAUTOGUI:
+                            pyautogui.hotkey('command', 'shift', 'enter')
+                        else:
+                            with self.keyboard.pressed(Key.cmd), self.keyboard.pressed(Key.shift):
+                                self.keyboard.press(Key.enter)
+                                self.keyboard.release(Key.enter)
+                    else:
+                        # SAFE Google Slides trigger: Ctrl + Shift + F5. Never reloads the browser!
+                        if HAS_PYAUTOGUI:
+                            pyautogui.hotkey('ctrl', 'shift', 'f5')
+                        else:
+                            with self.keyboard.pressed(Key.ctrl), self.keyboard.pressed(Key.shift):
+                                self.keyboard.press(Key.f5)
+                                self.keyboard.release(Key.f5)
+
+                elif platform in ("canva", "generic_web"):
+                    if sys.platform == "darwin":
+                        if HAS_PYAUTOGUI:
+                            pyautogui.hotkey('command', 'option', 'p')
+                        else:
+                            with self.keyboard.pressed(Key.cmd), self.keyboard.pressed(Key.alt):
+                                self.keyboard.press('p')
+                                self.keyboard.release('p')
+                    else:
+                        if HAS_PYAUTOGUI:
+                            pyautogui.hotkey('ctrl', 'alt', 'p')
+                        else:
+                            with self.keyboard.pressed(Key.ctrl), self.keyboard.pressed(Key.alt):
+                                self.keyboard.press('p')
+                                self.keyboard.release('p')
+
                 elif platform in ("powerpoint", "impress"):
                     self.keyboard.press(Key.f5)
                     self.keyboard.release(Key.f5)
+
                 elif platform == "pdf":
-                    with self.keyboard.pressed(Key.ctrl):
-                        self.keyboard.press('l')
-                        self.keyboard.release('l')
+                    if HAS_PYAUTOGUI:
+                        pyautogui.hotkey('ctrl', 'l')
+                    else:
+                        with self.keyboard.pressed(Key.ctrl):
+                            self.keyboard.press('l')
+                            self.keyboard.release('l')
+
                 elif platform == "figma":
-                    with self.keyboard.pressed(Key.ctrl):
-                        with self.keyboard.pressed(Key.alt):
+                    if HAS_PYAUTOGUI:
+                        pyautogui.hotkey('ctrl', 'alt', 'enter')
+                    else:
+                        with self.keyboard.pressed(Key.ctrl), self.keyboard.pressed(Key.alt):
                             self.keyboard.press(Key.enter)
                             self.keyboard.release(Key.enter)
-                else:
-                    with self.keyboard.pressed(Key.ctrl):
-                        with self.keyboard.pressed(Key.alt):
-                            self.keyboard.press('p')
-                            self.keyboard.release('p')
             else:
                 self.keyboard.press(Key.esc)
                 self.keyboard.release(Key.esc)
+
             self.last_emulated_time = time.time()
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[SLIDESHOW] Error: {e}")
 
     def execute_toggle_slideshow(self):
         self.slideshow_active = not self.slideshow_active
         self.last_emulated_time = time.time()
-        win_title = self._get_active_window_title()
-        _, pres_title = SlideContextTracker.find_open_presentation_window()
-        platform = self.detect_presentation_platform(pres_title or win_title)
-        threading.Thread(target=self._async_toggle_slideshow_worker, args=(self.slideshow_active,), daemon=True).start()
+        platform, _ = self.refresh_active_platform(min_interval=0.0)
+        
+        threading.Thread(
+            target=self._async_toggle_slideshow_worker,
+            args=(self.slideshow_active,),
+            daemon=True
+        ).start()
+        
         if self.slideshow_active:
             return f"Enter Slideshow ({platform.replace('_', ' ').title()})"
         return "Exit Slideshow (Esc)"
 
-    def execute_blackout_screen(self):
-        self.last_emulated_time = time.time()
-        threading.Thread(target=self._async_key_worker, args=("b",), daemon=True).start()
-        return "Blackout / Unblack Screen (Key B)"
+    # --------------------------------------------------------------------------
+    # SLIDE NAVIGATION HELPERS
+    # --------------------------------------------------------------------------
+
+    def _type_digits_and_enter(self, number_val: int):
+        for ch in str(max(1, int(number_val))):
+            self.keyboard.press(ch)
+            self.keyboard.release(ch)
+        self.keyboard.press(Key.enter)
+        self.keyboard.release(Key.enter)
+
+    def _step_arrows(self, delta: int):
+        arrow_key = Key.right if delta > 0 else Key.left
+        steps = min(abs(int(delta)), 60)
+        for _ in range(steps):
+            self.keyboard.press(arrow_key)
+            self.keyboard.release(arrow_key)
+            time.sleep(0.025)
+
+    # --------------------------------------------------------------------------
+    # ASYNCHRONOUS SLIDE JUMP - PER-PLATFORM
+    # --------------------------------------------------------------------------
 
     def _async_jump_slide_worker(self, target_slide, current_slide=1):
         try:
             self.last_emulated_time = time.time()
-            win_title = self._focus_presentation_window()
-            platform = self.detect_presentation_platform(win_title)
-            target_n = max(1, int(target_slide))
+            _, platform = self._focus_presentation_window()
 
-            if platform in ("canva", "keynote", "figma"):
-                delta = target_n - current_slide
-                arrow_key = Key.right if delta > 0 else Key.left
-                for _ in range(abs(delta)):
-                    self.keyboard.press(arrow_key)
-                    self.keyboard.release(arrow_key)
-                    time.sleep(0.01)
+            target_n = max(1, int(target_slide))
+            curr_n = max(1, int(current_slide))
+            delta = target_n - curr_n
+
+            if platform in ("canva", "keynote", "figma", "generic_web"):
+                if delta != 0:
+                    self._step_arrows(delta)
+
             elif platform == "pdf":
-                with self.keyboard.pressed(Key.ctrl):
-                    with self.keyboard.pressed(Key.shift):
+                if HAS_PYAUTOGUI:
+                    pyautogui.hotkey('ctrl', 'shift', 'n')
+                else:
+                    with self.keyboard.pressed(Key.ctrl), self.keyboard.pressed(Key.shift):
                         self.keyboard.press('n')
                         self.keyboard.release('n')
-                time.sleep(0.08)
-                for ch in str(target_n):
-                    self.keyboard.press(ch)
-                    self.keyboard.release(ch)
-                    time.sleep(0.01)
-                self.keyboard.press(Key.enter)
-                self.keyboard.release(Key.enter)
+                time.sleep(0.05)
+                self._type_digits_and_enter(target_n)
+
             else:
-                for ch in str(target_n):
-                    self.keyboard.press(ch)
-                    self.keyboard.release(ch)
-                    time.sleep(0.01)
-                self.keyboard.press(Key.enter)
-                self.keyboard.release(Key.enter)
+                self._type_digits_and_enter(target_n)
 
             self.last_emulated_time = time.time()
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[SLIDE NAVIGATION] Error: {e}")
 
     def execute_jump_to_slide(self, slide_num, current_slide=1):
         self.last_emulated_time = time.time()
@@ -1610,7 +3210,11 @@ class OSActionDispatcher:
             args=(slide_num, current_slide),
             daemon=True
         ).start()
-        return f"Jump to Slide {slide_num}"
+        return f"Jump to Slide {slide_num} ({self.current_platform})"
+
+    # --------------------------------------------------------------------------
+    # KEYBOARD WORKER & GESTURE DISPATCHER
+    # --------------------------------------------------------------------------
 
     def _async_key_worker(self, key_action):
         try:
@@ -1627,10 +3231,11 @@ class OSActionDispatcher:
             elif HAS_PYAUTOGUI:
                 pyautogui.press(key_action)
             self.last_emulated_time = time.time()
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[KEYBOARD] Error: {e}")
 
     def execute_shortcut(self, gesture_name, mappings, states=None):
+        self.refresh_active_platform()
         if states and not states.get(gesture_name, True):
             return "Disabled"
 
@@ -1639,6 +3244,7 @@ class OSActionDispatcher:
             return "None"
 
         low = mapped_key.lower()
+
         if "engine" in low or "toggle" in low or "pause" in low:
             return "Engine Toggle"
         elif "air-draw" in low or "draw" in low:
@@ -1669,9 +3275,8 @@ class OSActionDispatcher:
 
         return mapped_key
 
-
 # ==============================================================================
-# 4. SIGNAL PROCESSING: EXPONENTIAL MOVING AVERAGE (EMA)
+# 4. SIGNAL SMOOTHING FILTER (EMA) SECTION
 # ==============================================================================
 class ExponentialMovingAverage:
     def __init__(self, alpha=0.42, fast_alpha=0.80, velocity_threshold=0.18):
@@ -1705,35 +3310,46 @@ class ExponentialMovingAverage:
 
 
 # ==============================================================================
-# 5. INSTANT-ARMING TABLET PINCH-IN & PINCH-OUT CONTROLLER
+# 5. EXPLICITLY LOCKED / UNLOCKED PINCH-TO-ZOOM CONTROLLER SECTION
 # ==============================================================================
 class TabletPinchZoomController:
+    STATE_LOCKED = "LOCKED"
     STATE_IDLE = "IDLE"
     STATE_ARMED = "ARMED"
     STATE_ZOOM_IN = "PINCH OUT (ZOOM IN)"
     STATE_ZOOM_OUT = "PINCH IN (ZOOM OUT)"
 
     def __init__(self):
-        self.ratio_ema = ExponentialMovingAverage(alpha=0.55, fast_alpha=0.88)
-        self.state = self.STATE_IDLE
+        self.ratio_ema = ExponentialMovingAverage(alpha=0.65, fast_alpha=0.92)
+        self.state = self.STATE_LOCKED
+        self.unlocked = False
         self.anchor_ratio = 0.0
         self.prev_smoothed_ratio = None
         self.zoom_accumulator = 0.0
 
-        self.RELEASE_RATIO = 1.50
-        self.STEP_SENSITIVITY = 0.042
-        self.DEADZONE_DELTA = 0.016
-        self.DEADZONE_FRAME = 0.004
+        self.ENTER_PINCH_RATIO = 0.78
+        self.RELEASE_RATIO = 1.75
+        self.STEP_SENSITIVITY = 0.026
+        self.DEADZONE_DELTA = 0.010
+        self.DEADZONE_FRAME = 0.002
 
         self.last_zoom_dir = 0
         self.last_active_time = 0.0
 
-    def reset(self):
-        self.state = self.STATE_IDLE
+    def set_unlocked(self, flag: bool):
+        self.unlocked = bool(flag)
         self.ratio_ema.reset()
         self.prev_smoothed_ratio = None
         self.zoom_accumulator = 0.0
         self.last_zoom_dir = 0
+        self.state = self.STATE_IDLE if self.unlocked else self.STATE_LOCKED
+
+    def reset_active_session(self):
+        self.ratio_ema.reset()
+        self.prev_smoothed_ratio = None
+        self.zoom_accumulator = 0.0
+        self.last_zoom_dir = 0
+        self.state = self.STATE_IDLE if self.unlocked else self.STATE_LOCKED
 
     @staticmethod
     def _dist(lm1, lm2):
@@ -1752,70 +3368,39 @@ class TabletPinchZoomController:
         hand_scale = max(0.65 * palm_bone + 0.35 * palm_knuckle_span, 1e-4)
         return cls._dist(thumb_tip, index_tip) / hand_scale
 
-    def _is_pinch_zoom_posture(self, landmarks, smoothed_ratio):
-        wrist = landmarks.landmark[0]
-        thumb_tip = landmarks.landmark[4]
-        thumb_mcp = landmarks.landmark[2]
-        index_tip = landmarks.landmark[8]
-        index_pip = landmarks.landmark[6]
-        index_mcp = landmarks.landmark[5]
-        middle_tip = landmarks.landmark[12]
-        middle_pip = landmarks.landmark[10]
-        ring_tip = landmarks.landmark[16]
-        ring_pip = landmarks.landmark[14]
-        pinky_tip = landmarks.landmark[20]
-        pinky_pip = landmarks.landmark[18]
-        pinky_mcp = landmarks.landmark[17]
-
-        dx_index = index_tip.x - wrist.x
-        dy_index = index_tip.y - wrist.y
-        if abs(dx_index) > 0.12 and abs(dx_index) > abs(dy_index) * 1.15:
+    def is_pinch_zoom_posture(self, landmarks, smoothed_ratio, norm_velocity_x=0.0):
+        if not self.unlocked or abs(norm_velocity_x) > 1.45:
             return False
 
-        index_curled = self._dist(index_tip, wrist) < self._dist(index_pip, wrist) * 1.03
+        wrist = landmarks.landmark[0]
+        index_tip = landmarks.landmark[8]
+        index_pip = landmarks.landmark[6]
+
+        index_curled = self._dist(index_tip, wrist) < self._dist(index_pip, wrist) * 0.88
         if index_curled:
             return False
 
-        index_reach = self._dist(index_tip, wrist) / max(self._dist(index_mcp, wrist), 1e-4)
-        thumb_reach = self._dist(thumb_tip, wrist) / max(self._dist(thumb_mcp, wrist), 1e-4)
-        if index_reach < 0.90 or thumb_reach < 0.90:
-            return False
-            
-        # [NEW CHECK]: If the thumb is tucked against the palm base, it is an index point, NOT a zoom.
-        thumb_to_index = self._dist(thumb_tip, index_mcp)
-        palm_width = self._dist(index_mcp, pinky_mcp)
-        if thumb_to_index < palm_width * 0.75:
-            return False
+        if self.state not in (self.STATE_LOCKED, self.STATE_IDLE):
+            return smoothed_ratio <= self.RELEASE_RATIO
 
-        ring_curled = self._dist(ring_tip, wrist) < self._dist(ring_pip, wrist) * 1.18
-        pinky_curled = self._dist(pinky_tip, wrist) < self._dist(pinky_pip, wrist) * 1.18
-        middle_curled = self._dist(middle_tip, wrist) < self._dist(middle_pip, wrist) * 1.20
+        return smoothed_ratio <= self.ENTER_PINCH_RATIO
 
-        if self.state != self.STATE_IDLE:
-            all_open = (not ring_curled) and (not pinky_curled) and (not middle_curled) and (smoothed_ratio > 0.78)
-            if all_open or smoothed_ratio > self.RELEASE_RATIO:
-                return False
-            return True
+    def update(self, landmarks, norm_velocity_x, mp_hand_score=0.95, step_sensitivity=0.026, draw_active=False):
+        if not self.unlocked:
+            self.state = self.STATE_LOCKED
+            return self.STATE_LOCKED, 0, 0.0, "", 0.0
 
-        if smoothed_ratio <= 0.64:
-            return True
-        if (ring_curled and pinky_curled and middle_curled) and smoothed_ratio <= 0.98:
-            return True
+        if draw_active:
+            self.reset_active_session()
+            return self.STATE_IDLE, 0, 0.0, "", 0.0
 
-        return False
-
-    def update(self, landmarks, norm_velocity_x, mp_hand_score=0.95, step_sensitivity=0.042):
         self.STEP_SENSITIVITY = float(step_sensitivity)
         now = time.perf_counter()
         normalized_ratio = self.get_pinch_ratio(landmarks)
         smoothed_ratio = self.ratio_ema.filter(normalized_ratio, now)
 
-        if abs(norm_velocity_x) > 1.80:
-            self.reset()
-            return self.STATE_IDLE, 0, smoothed_ratio, "", 0.0
-
-        if not self._is_pinch_zoom_posture(landmarks, smoothed_ratio):
-            self.reset()
+        if not self.is_pinch_zoom_posture(landmarks, smoothed_ratio, norm_velocity_x=norm_velocity_x):
+            self.reset_active_session()
             return self.STATE_IDLE, 0, smoothed_ratio, "", 0.0
 
         zoom_ticks = 0
@@ -1824,14 +3409,14 @@ class TabletPinchZoomController:
 
         if self.state == self.STATE_IDLE:
             self.state = self.STATE_ARMED
-            self.anchor_ratio = max(smoothed_ratio, 0.24)
+            self.anchor_ratio = max(smoothed_ratio, 0.18)
             self.prev_smoothed_ratio = smoothed_ratio
             self.zoom_accumulator = 0.0
-            status_label = "PINCH LOCKED (SPREAD / PINCH)"
+            status_label = "PINCH READY (SPREAD + / PINCH -)"
             dynamic_conf = float(np.clip(mp_hand_score * 96.0, 84.0, 98.8))
 
         elif self.state == self.STATE_ARMED:
-            status_label = "PINCH LOCKED (SPREAD / PINCH)"
+            status_label = "PINCH READY (SPREAD + / PINCH -)"
             delta_from_anchor = smoothed_ratio - self.anchor_ratio
             self.prev_smoothed_ratio = smoothed_ratio
             dynamic_conf = float(np.clip(mp_hand_score * 96.0 + abs(delta_from_anchor) * 20.0, 85.0, 99.2))
@@ -1858,7 +3443,7 @@ class TabletPinchZoomController:
                 self.last_zoom_dir = 1 if zoom_ticks > 0 else -1
                 self.last_active_time = now
 
-            displacement_strength = min(abs(smoothed_ratio - self.anchor_ratio) / 0.35, 1.0)
+            displacement_strength = min(abs(smoothed_ratio - self.anchor_ratio) / 0.30, 1.0)
             dynamic_conf = float(np.clip((0.75 * mp_hand_score + 0.25 * displacement_strength) * 100.0, 85.0, 99.8))
 
             scale_pct = int(np.clip((smoothed_ratio / self.anchor_ratio) * 100, 40, 300))
@@ -1873,36 +3458,101 @@ class TabletPinchZoomController:
 
 
 # ==============================================================================
-# 6. HYBRID STATIC-DIRECTION & MULTIMODAL GESTURE ENGINE
+# 6. HAND GESTURE RECOGNITION SECTION (SYMMETRIC LEFT/RIGHT SWIPE + ANY ANGLE)
 # ==============================================================================
 class VisionGestureEngine:
     def __init__(self, model_path=MODEL_FILE):
-        if not os.path.exists(model_path):
-            train_mlp.main()
+        self.model_loaded = False
+        self.model_status = "Pre-trained weights not found (using geometric/kinematic rules)"
+        self.classes = [
+            "Left Swipe",
+            "Right Swipe",
+            "Open Palm",
+            "Pinch In / Out",
+            "Index Finger Point",
+        ]
+        self.model = None
 
-        checkpoint = torch.load(model_path)
-        self.classes = checkpoint["classes"]
-        self.model = train_mlp.WAVE_MLP(input_dim=42, num_classes=len(self.classes))
-        self.model.load_state_dict(checkpoint["model_state_dict"])
-        self.model.eval()
+        if os.path.exists(model_path):
+            try:
+                import train_mlp
+                checkpoint = torch.load(model_path, map_location="cpu")
+                loaded_classes = checkpoint.get("classes", self.classes)
+                net = train_mlp.WAVE_MLP(input_dim=42, num_classes=len(loaded_classes))
+                net.load_state_dict(checkpoint["model_state_dict"])
+                net.eval()
+                self.classes = loaded_classes
+                self.model = net
+                self.model_loaded = True
+                self.model_status = "Loaded pre-trained gesture_mlp.pth"
+            except Exception as e:
+                self.model_status = f"Model load skipped ({str(e)[:45]})"
 
-        self.trajectory = deque(maxlen=4)
+        self.trajectory = deque(maxlen=5)
         self.prediction_buffer = deque(maxlen=2)
         self.last_trigger_time = 0.0
         self.last_swipe_dir = None
         self.last_swipe_time = 0.0
-        self.RECOIL_LOCK_SEC = 0.65
+        self.RECOIL_LOCK_SEC = 0.85
         self.swipe_latched = False
         self.thumb_latched = False
         self.peace_latched = False
-        self.fist_latched = False
+        self.undo_latched = False
+        self.star_latched = False
+        self.zoom_lock_latched = False
 
     def reset_tracking(self):
         self.trajectory.clear()
         self.prediction_buffer.clear()
 
     @staticmethod
-    def is_within_safe_frame_margin(landmarks, margin=0.035):
+    def get_palm_scale(landmarks) -> float:
+        wrist = landmarks.landmark[0]
+        middle_mcp = landmarks.landmark[9]
+        return max(math.hypot(middle_mcp.x - wrist.x, middle_mcp.y - wrist.y), 1e-4)
+
+    @classmethod
+    def is_far_range_hand(cls, landmarks) -> bool:
+        return cls.get_palm_scale(landmarks) < 0.115
+
+    @staticmethod
+    def _is_finger_extended(landmarks, tip_idx, pip_idx, mcp_idx, far=False):
+        """Angle-invariant finger extension check; requires genuine extension so a closed fist doesn't latch."""
+        wrist = landmarks.landmark[0]
+        tip = landmarks.landmark[tip_idx]
+        pip = landmarks.landmark[pip_idx]
+        mcp = landmarks.landmark[mcp_idx]
+
+        d_tip_w = math.hypot(tip.x - wrist.x, tip.y - wrist.y)
+        d_pip_w = math.hypot(pip.x - wrist.x, pip.y - wrist.y)
+        d_mcp_w = math.hypot(mcp.x - wrist.x, mcp.y - wrist.y)
+        d_tip_mcp = math.hypot(tip.x - mcp.x, tip.y - mcp.y)
+        d_pip_mcp = math.hypot(pip.x - mcp.x, pip.y - mcp.y)
+
+        ratio_w = 1.08 if far else 1.14
+        ratio_m = 1.38 if far else 1.48
+        return (
+            (d_tip_w > d_pip_w * ratio_w)
+            and (d_tip_w > d_mcp_w * 1.16)
+            and (d_tip_mcp > d_pip_mcp * ratio_m)
+        )
+
+    @staticmethod
+    def _is_finger_folded(landmarks, tip_idx, pip_idx, mcp_idx, far=False):
+        """Angle-invariant finger curl check (works when hand is tilted or angled)."""
+        wrist = landmarks.landmark[0]
+        tip = landmarks.landmark[tip_idx]
+        pip = landmarks.landmark[pip_idx]
+        mcp = landmarks.landmark[mcp_idx]
+
+        d_tip_w = math.hypot(tip.x - wrist.x, tip.y - wrist.y)
+        d_pip_w = math.hypot(pip.x - wrist.x, pip.y - wrist.y)
+        d_mcp_w = math.hypot(mcp.x - wrist.x, mcp.y - wrist.y)
+        margin = 1.09 if far else 1.04
+        return (d_tip_w < d_pip_w * margin) or (d_tip_w < d_mcp_w * 1.08)
+
+    @staticmethod
+    def is_within_safe_frame_margin(landmarks, margin=0.025):
         wrist = landmarks.landmark[0]
         return (margin <= wrist.x <= (1.0 - margin)) and (margin <= wrist.y <= (1.0 - margin))
 
@@ -1922,149 +3572,136 @@ class VisionGestureEngine:
             return False
         if self.last_swipe_dir is None:
             return False
-        if candidate_gesture != self.last_swipe_dir and not is_deliberate_point:
+        if candidate_gesture != self.last_swipe_dir:
             if (now_time - self.last_swipe_time) < self.RECOIL_LOCK_SEC:
                 return True
         return False
 
-    @staticmethod
-    def is_strict_open_palm(landmarks, zoom_active=False):
+    @classmethod
+    def is_strict_open_palm(cls, landmarks, zoom_active=False):
+        """Works at any wrist angle as long as all 4 fingers + thumb are open in camera frame."""
         if zoom_active:
             return False
-        wrist = landmarks.landmark[0]
-        index_tip, index_pip = landmarks.landmark[8], landmarks.landmark[6]
-        middle_tip, middle_pip = landmarks.landmark[12], landmarks.landmark[10]
-        ring_tip, ring_pip = landmarks.landmark[16], landmarks.landmark[14]
-        pinky_tip, pinky_pip = landmarks.landmark[20], landmarks.landmark[18]
 
-        index_up = math.hypot(index_tip.x - wrist.x, index_tip.y - wrist.y) > math.hypot(index_pip.x - wrist.x, index_pip.y - wrist.y) * 1.16
-        middle_up = math.hypot(middle_tip.x - wrist.x, middle_tip.y - wrist.y) > math.hypot(middle_pip.x - wrist.x, middle_pip.y - wrist.y) * 1.16
-        ring_folded = math.hypot(ring_tip.x - wrist.x, ring_tip.y - wrist.y) < math.hypot(ring_pip.x - wrist.x, ring_pip.y - wrist.y) * 1.04
-        pinky_folded = math.hypot(pinky_tip.x - wrist.x, pinky_tip.y - wrist.y) < math.hypot(pinky_pip.x - wrist.x, pinky_pip.y - wrist.y) * 1.04
-        v_spread = math.hypot(index_tip.x - middle_tip.x, index_tip.y - middle_tip.y) > 0.035
-
-        return index_up and middle_up and ring_folded and pinky_folded and v_spread
-
-    @staticmethod
-    def is_thumbs_up_slideshow_gesture(landmarks, zoom_active=False):
-        if zoom_active:
-            return False
-        wrist = landmarks.landmark[0]
-        thumb_tip = landmarks.landmark[4]
-        index_tip, index_pip = landmarks.landmark[8], landmarks.landmark[6]
-        middle_tip, middle_pip, middle_mcp = landmarks.landmark[12], landmarks.landmark[10], landmarks.landmark[9]
-        ring_tip, ring_pip = landmarks.landmark[16], landmarks.landmark[14]
-        pinky_tip, pinky_pip, pinky_mcp = landmarks.landmark[20], landmarks.landmark[18], landmarks.landmark[17]
-
-        palm_len = max(math.hypot(middle_mcp.x - wrist.x, middle_mcp.y - wrist.y), 1e-4)
-
+        far = cls.is_far_range_hand(landmarks)
         f_extended = (
-            math.hypot(index_tip.x - wrist.x, index_tip.y - wrist.y) > math.hypot(index_pip.x - wrist.x, index_pip.y - wrist.y) * 1.14 and
-            math.hypot(middle_tip.x - wrist.x, middle_tip.y - wrist.y) > math.hypot(middle_pip.x - wrist.x, middle_pip.y - wrist.y) * 1.14 and
-            math.hypot(ring_tip.x - wrist.x, ring_tip.y - wrist.y) > math.hypot(ring_pip.x - wrist.x, ring_pip.y - wrist.y) * 1.12 and
-            math.hypot(pinky_tip.x - wrist.x, pinky_tip.y - wrist.y) > math.hypot(pinky_pip.x - wrist.x, pinky_pip.y - wrist.y) * 1.10
+            cls._is_finger_extended(landmarks, 8, 6, 5, far=far) and
+            cls._is_finger_extended(landmarks, 12, 10, 9, far=far) and
+            cls._is_finger_extended(landmarks, 16, 14, 13, far=far) and
+            cls._is_finger_extended(landmarks, 20, 18, 17, far=far)
         )
         if not f_extended:
             return False
 
+        thumb_tip = landmarks.landmark[4]
+        index_tip = landmarks.landmark[8]
+        pinky_mcp = landmarks.landmark[17]
+        palm_len = cls.get_palm_scale(landmarks)
+
         pinch_dist = math.hypot(thumb_tip.x - index_tip.x, thumb_tip.y - index_tip.y) / palm_len
         thumb_ext = math.hypot(thumb_tip.x - pinky_mcp.x, thumb_tip.y - pinky_mcp.y) / palm_len
-        if pinch_dist < 0.50 or thumb_ext < 0.85:
-            return False
+        min_pinch = 0.38 if far else 0.45
+        min_thumb = 0.70 if far else 0.80
+        return (pinch_dist >= min_pinch) and (thumb_ext >= min_thumb)
 
-        dx_mid = abs(middle_tip.x - wrist.x)
-        dy_mid = abs(middle_tip.y - wrist.y)
-        if dx_mid > dy_mid * 0.85:
-            return False
-
-        return True
-
-    @staticmethod
-    def is_closed_fist_blackout_gesture(landmarks, zoom_active=False):
-        if zoom_active:
-            return False
-        wrist = landmarks.landmark[0]
-        thumb_tip, thumb_mcp = landmarks.landmark[4], landmarks.landmark[2]
-        index_tip, index_mcp = landmarks.landmark[8], landmarks.landmark[5]
-        middle_tip, middle_mcp = landmarks.landmark[12], landmarks.landmark[9]
-        ring_tip, ring_mcp = landmarks.landmark[16], landmarks.landmark[13]
-        pinky_tip, pinky_mcp = landmarks.landmark[20], landmarks.landmark[17]
-
-        if thumb_tip.y < (index_mcp.y - 0.035):
-            return False
-
-        all_curled = (
-            math.hypot(index_tip.x - wrist.x, index_tip.y - wrist.y) < math.hypot(index_mcp.x - wrist.x, index_mcp.y - wrist.y) * 1.08 and
-            math.hypot(middle_tip.x - wrist.x, middle_tip.y - wrist.y) < math.hypot(middle_mcp.x - wrist.x, middle_mcp.y - wrist.y) * 1.08 and
-            math.hypot(ring_tip.x - wrist.x, ring_tip.y - wrist.y) < math.hypot(ring_mcp.x - wrist.x, ring_mcp.y - wrist.y) * 1.08 and
-            math.hypot(pinky_tip.x - wrist.x, pinky_tip.y - wrist.y) < math.hypot(pinky_mcp.x - wrist.x, pinky_mcp.y - wrist.y) * 1.08
+    @classmethod
+    def is_four_finger_zoom_lock_gesture(cls, landmarks):
+        far = cls.is_far_range_hand(landmarks)
+        four_up = (
+            cls._is_finger_extended(landmarks, 8, 6, 5, far=far) and
+            cls._is_finger_extended(landmarks, 12, 10, 9, far=far) and
+            cls._is_finger_extended(landmarks, 16, 14, 13, far=far) and
+            cls._is_finger_extended(landmarks, 20, 18, 17, far=far)
         )
-        return all_curled
+        if not four_up:
+            return False
+        thumb_tip = landmarks.landmark[4]
+        pinky_mcp = landmarks.landmark[17]
+        palm_len = cls.get_palm_scale(landmarks)
+        thumb_tucked = (math.hypot(thumb_tip.x - pinky_mcp.x, thumb_tip.y - pinky_mcp.y) / palm_len) < 0.74
+        return thumb_tucked
 
-    @staticmethod
-    def is_peace_voice_gesture(landmarks, zoom_active=False):
+    @classmethod
+    def is_peace_voice_gesture(cls, landmarks, zoom_active=False):
         if zoom_active:
             return False
-        wrist = landmarks.landmark[0]
-        index_tip, index_pip = landmarks.landmark[8], landmarks.landmark[6]
-        middle_tip, middle_pip = landmarks.landmark[12], landmarks.landmark[10]
-        ring_tip, ring_pip = landmarks.landmark[16], landmarks.landmark[14]
-        pinky_tip, pinky_pip = landmarks.landmark[20], landmarks.landmark[18]
-
-        index_up = math.hypot(index_tip.x - wrist.x, index_tip.y - wrist.y) > math.hypot(index_pip.x - wrist.x, index_pip.y - wrist.y) * 1.16
-        middle_up = math.hypot(middle_tip.x - wrist.x, middle_tip.y - wrist.y) > math.hypot(middle_pip.x - wrist.x, middle_pip.y - wrist.y) * 1.16
-        ring_folded = math.hypot(ring_tip.x - wrist.x, ring_tip.y - wrist.y) < math.hypot(ring_pip.x - wrist.x, ring_pip.y - wrist.y) * 1.04
-        pinky_folded = math.hypot(pinky_tip.x - wrist.x, pinky_tip.y - wrist.y) < math.hypot(pinky_pip.x - wrist.x, pinky_pip.y - wrist.y) * 1.04
-        
-        # [NEW CHECK]: Loosened from 0.035 to 0.025 so it tracks easily from further distances
-        v_spread = math.hypot(index_tip.x - middle_tip.x, index_tip.y - middle_tip.y) > 0.025
-
+        far = cls.is_far_range_hand(landmarks)
+        index_up = cls._is_finger_extended(landmarks, 8, 6, 5, far=far)
+        middle_up = cls._is_finger_extended(landmarks, 12, 10, 9, far=far)
+        ring_folded = cls._is_finger_folded(landmarks, 16, 14, 13, far=far)
+        pinky_folded = cls._is_finger_folded(landmarks, 20, 18, 17, far=far)
+        index_tip, middle_tip = landmarks.landmark[8], landmarks.landmark[12]
+        v_spread = math.hypot(index_tip.x - middle_tip.x, index_tip.y - middle_tip.y) > (0.011 if far else 0.020)
         return index_up and middle_up and ring_folded and pinky_folded and v_spread
 
-    @staticmethod
-    def is_thumbs_up_slideshow_gesture(landmarks, zoom_active=False):
+    @classmethod
+    def is_static_undo_three_finger_gesture(cls, landmarks, zoom_active=False):
+        if zoom_active:
+            return False
+        far = cls.is_far_range_hand(landmarks)
+        index_up = cls._is_finger_extended(landmarks, 8, 6, 5, far=far)
+        middle_up = cls._is_finger_extended(landmarks, 12, 10, 9, far=far)
+        ring_up = cls._is_finger_extended(landmarks, 16, 14, 13, far=far)
+        pinky_folded = cls._is_finger_folded(landmarks, 20, 18, 17, far=far)
+        return index_up and middle_up and ring_up and pinky_folded
+
+    @classmethod
+    def is_static_star_pinky_gesture(cls, landmarks, zoom_active=False):
+        if zoom_active:
+            return False
+        far = cls.is_far_range_hand(landmarks)
+        pinky_up = cls._is_finger_extended(landmarks, 20, 18, 17, far=far)
+        index_folded = cls._is_finger_folded(landmarks, 8, 6, 5, far=far)
+        middle_folded = cls._is_finger_folded(landmarks, 12, 10, 9, far=far)
+        ring_folded = cls._is_finger_folded(landmarks, 16, 14, 13, far=far)
+        return pinky_up and index_folded and middle_folded and ring_folded
+
+    @classmethod
+    def is_thumbs_up_slideshow_gesture(cls, landmarks, zoom_active=False):
         if zoom_active:
             return False
         wrist = landmarks.landmark[0]
         thumb_tip, thumb_ip, thumb_mcp = landmarks.landmark[4], landmarks.landmark[3], landmarks.landmark[2]
-        index_tip, index_mcp = landmarks.landmark[8], landmarks.landmark[5]
-        middle_tip, middle_mcp = landmarks.landmark[12], landmarks.landmark[9]
-        ring_tip, ring_mcp = landmarks.landmark[16], landmarks.landmark[13]
-        pinky_tip, pinky_mcp = landmarks.landmark[20], landmarks.landmark[17]
+        index_mcp = landmarks.landmark[5]
 
-        palm_len = max(math.hypot(middle_mcp.x - wrist.x, middle_mcp.y - wrist.y), 1e-4)
-        thumb_ext = math.hypot(thumb_tip.x - wrist.x, thumb_tip.y - wrist.y) / palm_len
+        palm_len = cls.get_palm_scale(landmarks)
+        if palm_len < 0.032:
+            return False
+        far = palm_len < 0.115
 
-        thumb_high_above_knuckle = (
-            (thumb_mcp.y - thumb_tip.y) > 0.09 and
-            (thumb_ip.y - thumb_tip.y) > 0.035 and
-            (index_mcp.y - thumb_tip.y) > 0.055 and
-            thumb_ext > 1.25
+        thumb_reach_wrist = math.hypot(thumb_tip.x - wrist.x, thumb_tip.y - wrist.y) / palm_len
+        up_over_thumb_mcp = (thumb_mcp.y - thumb_tip.y) / palm_len
+        up_over_thumb_ip = (thumb_ip.y - thumb_tip.y) / palm_len
+        up_over_index_mcp = (index_mcp.y - thumb_tip.y) / palm_len
+
+        min_mcp_lift = 0.42 if far else 0.56
+        min_ip_lift = 0.14 if far else 0.22
+        min_idx_lift = 0.25 if far else 0.36
+        min_ext = 1.08 if far else 1.22
+
+        thumb_up = (
+            up_over_thumb_mcp > min_mcp_lift and
+            up_over_thumb_ip > min_ip_lift and
+            up_over_index_mcp > min_idx_lift and
+            thumb_reach_wrist > min_ext
         )
+
         fingers_curled = (
-            math.hypot(index_tip.x - wrist.x, index_tip.y - wrist.y) < math.hypot(index_mcp.x - wrist.x, index_mcp.y - wrist.y) * 1.02 and
-            math.hypot(middle_tip.x - wrist.x, middle_tip.y - wrist.y) < math.hypot(middle_mcp.x - wrist.x, middle_mcp.y - wrist.y) * 1.02 and
-            math.hypot(ring_tip.x - wrist.x, ring_tip.y - wrist.y) < math.hypot(ring_mcp.x - wrist.x, ring_mcp.y - wrist.y) * 1.02 and
-            math.hypot(pinky_tip.x - wrist.x, pinky_tip.y - wrist.y) < math.hypot(pinky_mcp.x - wrist.x, pinky_mcp.y - wrist.y) * 1.02
+            cls._is_finger_folded(landmarks, 8, 6, 5, far=far) and
+            cls._is_finger_folded(landmarks, 12, 10, 9, far=far) and
+            cls._is_finger_folded(landmarks, 16, 14, 13, far=far) and
+            cls._is_finger_folded(landmarks, 20, 18, 17, far=far)
         )
-        return thumb_high_above_knuckle and fingers_curled
+        return thumb_up and fingers_curled
 
     @classmethod
     def is_index_draw_pose(cls, landmarks, zoom_active=False, already_drawing=False):
         if zoom_active:
             return False
 
-        pinch_ratio = TabletPinchZoomController.get_pinch_ratio(landmarks)
-        if pinch_ratio < (0.52 if already_drawing else 0.66):
-            return False
-            
-        index_mcp = landmarks.landmark[5]
-        thumb_tip = landmarks.landmark[4]
-        pinky_mcp = landmarks.landmark[17]
-        palm_width = math.hypot(index_mcp.x - pinky_mcp.x, index_mcp.y - pinky_mcp.y)
-        thumb_to_index = math.hypot(thumb_tip.x - index_mcp.x, thumb_tip.y - index_mcp.y)
-        
-        if thumb_to_index > palm_width * 0.85 and not already_drawing:
+        far = cls.is_far_range_hand(landmarks)
+        index_extended = cls._is_finger_extended(landmarks, 8, 6, 5, far=far)
+        if not index_extended:
             return False
 
         if already_drawing:
@@ -2072,31 +3709,19 @@ class VisionGestureEngine:
                 return False
             if cls.is_peace_voice_gesture(landmarks, zoom_active=False):
                 return False
-            if cls.is_closed_fist_blackout_gesture(landmarks, zoom_active=False):
+            if cls.is_static_undo_three_finger_gesture(landmarks, zoom_active=False):
                 return False
             return True
 
-        wrist = landmarks.landmark[0]
-        index_tip, index_pip = landmarks.landmark[8], landmarks.landmark[6]
-        middle_tip, middle_pip = landmarks.landmark[12], landmarks.landmark[10]
-        ring_tip, ring_pip = landmarks.landmark[16], landmarks.landmark[14]
-        pinky_tip, pinky_pip = landmarks.landmark[20], landmarks.landmark[18]
-
-        dx = abs(index_tip.x - wrist.x)
-        dy = wrist.y - index_tip.y
-        if dy <= 0 or dx > dy * 0.72:
-            return False
-
-        index_up = math.hypot(index_tip.x - wrist.x, index_tip.y - wrist.y) > math.hypot(index_pip.x - wrist.x, index_pip.y - wrist.y) * 1.14
         others_curled = (
-            math.hypot(middle_tip.x - wrist.x, middle_tip.y - wrist.y) < math.hypot(middle_pip.x - wrist.x, middle_pip.y - wrist.y) * 1.06 and
-            math.hypot(ring_tip.x - wrist.x, ring_tip.y - wrist.y) < math.hypot(ring_pip.x - wrist.x, ring_pip.y - wrist.y) * 1.06 and
-            math.hypot(pinky_tip.x - wrist.x, pinky_tip.y - wrist.y) < math.hypot(pinky_pip.x - wrist.x, pinky_pip.y - wrist.y) * 1.06
+            cls._is_finger_folded(landmarks, 12, 10, 9, far=far) and
+            cls._is_finger_folded(landmarks, 16, 14, 13, far=far) and
+            cls._is_finger_folded(landmarks, 20, 18, 17, far=far)
         )
-        return index_up and others_curled
+        return others_curled
 
-    @staticmethod
-    def detect_static_direction_pose(landmarks, mp_hand_score=0.95):
+    @classmethod
+    def detect_static_direction_pose(cls, landmarks, mp_hand_score=0.95):
         wrist = landmarks.landmark[0]
         index_tip = landmarks.landmark[8]
         index_mcp = landmarks.landmark[5]
@@ -2106,18 +3731,22 @@ class VisionGestureEngine:
         index_len = math.hypot(dx, dy)
         palm_len = max(math.hypot(index_mcp.x - wrist.x, index_mcp.y - wrist.y), 1e-4)
 
+        far = cls.is_far_range_hand(landmarks)
+        min_ext = 1.04 if far else 1.12
+        min_norm_dx = 0.78 if far else 0.88
+
         extension_ratio = index_len / palm_len
         horizontal_dominance = abs(dx) / max(abs(dy), 1e-4)
         norm_dx = dx / palm_len
 
-        if extension_ratio > 1.10 and horizontal_dominance > 1.12:
+        if extension_ratio > min_ext and horizontal_dominance > 1.35:
             angle_clarity = min((horizontal_dominance - 1.0) / 1.5, 1.0)
             reach_clarity = min((extension_ratio - 1.0) / 0.8, 1.0)
             dyn_conf = float(np.clip((0.60 * mp_hand_score + 0.25 * angle_clarity + 0.15 * reach_clarity), 0.82, 0.996))
 
-            if norm_dx < -0.82:
+            if norm_dx < -min_norm_dx:
                 return "Left Swipe", "DIRECTION: LEFT", dyn_conf
-            elif norm_dx > 0.82:
+            elif norm_dx > min_norm_dx:
                 return "Right Swipe", "DIRECTION: RIGHT", dyn_conf
 
         if norm_dx < -0.55:
@@ -2129,9 +3758,11 @@ class VisionGestureEngine:
     def compute_velocity_and_swipe(self, landmarks, now_time, mp_hand_score=0.95):
         wrist = landmarks.landmark[0]
         middle_mcp = landmarks.landmark[9]
-        palm_len = max(math.hypot(middle_mcp.x - wrist.x, middle_mcp.y - wrist.y), 0.04)
+        raw_palm = math.hypot(middle_mcp.x - wrist.x, middle_mcp.y - wrist.y)
+        is_far = raw_palm < 0.115
+        palm_len = max(raw_palm, 0.028)
 
-        if self.trajectory and (now_time - self.trajectory[-1][1]) > 0.45:
+        if self.trajectory and (now_time - self.trajectory[-1][1]) > 0.50:
             self.trajectory.clear()
 
         self.trajectory.append((wrist.x, now_time, palm_len))
@@ -2147,40 +3778,28 @@ class VisionGestureEngine:
         norm_velocity_x = norm_dx / dt
 
         diffs = [self.trajectory[i][0] - self.trajectory[i - 1][0] for i in range(1, len(self.trajectory))]
-        min_step = 0.015 * p1
-        consistent_right = sum(1 for d in diffs if d > min_step) >= len(diffs) - 1
-        consistent_left = sum(1 for d in diffs if d < -min_step) >= len(diffs) - 1
+        min_step = 0.008 * p1
+        tol_steps = 2 if len(diffs) >= 4 else 1
+        consistent_right = sum(1 for d in diffs if d > -min_step) >= max(len(diffs) - tol_steps, 1) and sum(1 for d in diffs if d > min_step) >= 2
+        consistent_left = sum(1 for d in diffs if d < min_step) >= max(len(diffs) - tol_steps, 1) and sum(1 for d in diffs if d < -min_step) >= 2
 
         speed_factor = min(abs(norm_velocity_x) / 5.0, 1.0)
         dist_factor = min(abs(norm_dx) / 1.0, 1.0)
         dyn_conf = float(np.clip(0.55 * mp_hand_score + 0.30 * speed_factor + 0.15 * dist_factor, 0.84, 0.998))
 
-        if norm_dx > 0.34 and norm_velocity_x > 1.75 and consistent_right:
+        min_dx_thresh = 0.26 if is_far else 0.32
+        min_vel_thresh = 1.45 if is_far else 1.75
+
+        if norm_dx > min_dx_thresh and norm_velocity_x > min_vel_thresh and consistent_right:
             return norm_velocity_x, "Right Swipe", dyn_conf
-        elif norm_dx < -0.34 and norm_velocity_x < -1.75 and consistent_left:
+        elif norm_dx < -min_dx_thresh and norm_velocity_x < -min_vel_thresh and consistent_left:
             return norm_velocity_x, "Left Swipe", dyn_conf
 
         return norm_velocity_x, None, 0.0
 
-    def classify_static_mlp(self, landmarks, gesture_states=None):
-        features_42 = train_mlp.extract_42_features(landmarks).reshape(1, -1)
-        tensor_input = torch.from_numpy(features_42)
-        with torch.no_grad():
-            outputs = self.model(tensor_input)
-            probs = torch.softmax(outputs, dim=1).numpy()[0]
-
-        pred_idx = int(np.argmax(probs))
-        label = self.classes[pred_idx]
-        conf = float(probs[pred_idx])
-
-        if label in ("Left Swipe", "Right Swipe", "Open Palm") or "pinch" in label.lower():
-            return "Neutral", conf
-
-        return label, conf
-
 
 # ==============================================================================
-# 7. HIGH-DPI PIL ICON & GRAPHICS FACTORY
+# 7. HIGH-DPI PIL ICON & GRAPHICS FACTORY SECTION
 # ==============================================================================
 class GraphicsFactory:
     @staticmethod
@@ -2294,7 +3913,7 @@ class GraphicsFactory:
 
 
 # ==============================================================================
-# 8. STANDALONE DESKTOP GUI APPLICATION (MULTIMODAL PRESENTER SUITE)
+# 8. MAIN DESKTOP APPLICATION & REAL-TIME CONTROL LOOP SECTION
 # ==============================================================================
 class WaveDesktopApp:
     BG_MAIN = "#F8FAFC"
@@ -2315,11 +3934,11 @@ class WaveDesktopApp:
     PILL_BG = "#F1F5F9"
 
     DESCRIPTIONS = {
-        "Right Swipe": ("Next Slide — Fires once per swipe (returns to center to re-arm)", "→ Right Arrow", "→ Right Arrow"),
-        "Left Swipe": ("Previous Slide — Fires once per swipe (returns to center to re-arm)", "← Left Arrow", "← Left Arrow"),
-        "Open Palm": ("Pause Engine & Clear Ink — Hold Open Palm (1.2s) to toggle engine", "⏸ Engine Toggle", "⏸ Engine Toggle"),
-        "Pinch In / Out": ("Zoom Slide — Spread (+) or Pinch (-) like a tablet", "⊕ Ctrl + / -", "⊕ Ctrl + / -"),
-        "Index Finger Point": ("Air-Draw Annotation — Hold upright (0.28s) to lock Catmull-Rom pen", "✏️ Air-Draw Pen", "✏️ Air-Draw Pen")
+        "Right Swipe": ("Next Slide — Fires once per swipe (auto-scaled for 5m-10m+ range)", "→ Right Arrow", "→ Right Arrow"),
+        "Left Swipe": ("Previous Slide — Fires once per swipe (auto-scaled for 5m-10m+ range)", "← Left Arrow", "← Left Arrow"),
+        "Open Palm": ("Pause Engine & Wipe+Save Ink — Hold Open Palm (1.2s) to toggle engine", "⏸ Engine Toggle", "⏸ Engine Toggle"),
+        "Pinch In / Out": ("Zoom Slide — Unlock first (4-finger hold / button / 'Unlock zoom'), then Pinch or say 'Zoom 200'", "⊕ Ctrl + / -", "⊕ Ctrl + / -"),
+        "Index Finger Point": ("Air-Draw Annotation — Hold pointer finger up (0.25s) to draw; fold/hide finger to stop", "✏️ Air-Draw Pen", "✏️ Air-Draw Pen")
     }
 
     def __init__(self, root):
@@ -2334,12 +3953,27 @@ class WaveDesktopApp:
         self.os_dispatcher = OSActionDispatcher()
         self.vision_engine = VisionGestureEngine(MODEL_FILE)
         self.zoom_controller = TabletPinchZoomController()
+        self.zoom_controller.set_unlocked(bool(self.config.get("zoom_unlocked", False)))
 
         self.slide_tracker = SlideContextTracker()
+        self.knowledge_base = TraceableSlideKnowledgeBase(
+            session_root=SESSIONS_DIR,
+            deck_title=self.slide_tracker.deck_title,
+        )
 
+        self.spotlight_overlay = SpotlightFocusOverlay(self.root, radius=210)
         self.air_canvas = AirCanvasOverlay(self.root)
         self.voice_notes = VoiceStickyNoteManager(
-            self.root, self.slide_tracker, self.os_dispatcher, on_state_change=self._sync_voice_btn_ui
+            self.root,
+            self.slide_tracker,
+            self.knowledge_base,
+            self.os_dispatcher,
+            on_state_change=self._sync_voice_btn_ui,
+            on_focus_word=self.toggle_spotlight_on_drawn_ink,
+            on_zoom_command=self._set_zoom_unlocked,
+            on_zoom_percent=self._apply_voice_zoom_percent,
+            on_bookmark_command=self._handle_bookmark_command,
+            on_jump_to_slide=self._jump_to_specific_slide,
         )
         self.draw_x_ema = ExponentialMovingAverage(alpha=0.72, fast_alpha=1.00, velocity_threshold=0.04)
         self.draw_y_ema = ExponentialMovingAverage(alpha=0.72, fast_alpha=1.00, velocity_threshold=0.04)
@@ -2352,7 +3986,9 @@ class WaveDesktopApp:
         self.mp_drawing = mp.solutions.drawing_utils
         self.async_tracker = AsyncMediaPipeTracker(self.cam_stream, lambda: self.config)
 
-        os.makedirs("results", exist_ok=True)
+        os.makedirs(str(RUNTIME_DIR / "results"), exist_ok=True)
+        os.makedirs(SNAPSHOT_DIR, exist_ok=True)
+        os.makedirs(SESSIONS_DIR, exist_ok=True)
         self.log_start_time = time.time()
         self.logged_seconds = set()
         self._init_60s_telemetry_log()
@@ -2361,6 +3997,7 @@ class WaveDesktopApp:
         self.roi_drag_start_xy = (0.0, 0.0)
         self.roi_orig_bounds = [0.16, 0.10, 0.84, 0.90]
         self.MIN_ROI_SPAN = 0.15
+        self._spot_dragging = False
 
         self.last_processed_cam_id = -1
         self.frame_count = 0
@@ -2370,23 +4007,35 @@ class WaveDesktopApp:
         self.palm_hold_start = 0.0
         self.PALM_HOLD_DURATION = 1.2
         self.last_palm_toggle_time = 0.0
+        self._palm_ink_anchored_this_hold = False
+
+        self.zoom_lock_hold_start = 0.0
+        self.ZOOM_LOCK_HOLD_DURATION = 0.85
+        self.last_zoom_lock_toggle_time = 0.0
 
         self.peace_hold_start = 0.0
         self.PEACE_HOLD_DURATION = 1.0
         self.last_peace_trigger_time = 0.0
 
         self.thumb_hold_start = 0.0
-        self.THUMB_HOLD_DURATION = 1.0
+        self.THUMB_HOLD_DURATION = 0.85
         self.last_thumb_trigger_time = 0.0
 
-        self.fist_hold_start = 0.0
-        self.FIST_HOLD_DURATION = 0.8
-        self.last_fist_trigger_time = 0.0
+        self.undo_hold_start = 0.0
+        self.UNDO_HOLD_DURATION = 0.90
+        self.last_undo_trigger_time = 0.0
+
+        self.star_hold_start = 0.0
+        self.STAR_HOLD_DURATION = 0.65
+        self.last_star_trigger_time = 0.0
 
         self.draw_arm_start = 0.0
-        self.DRAW_ARM_DURATION = 0.28
+        self.DRAW_ARM_DURATION = 0.25
 
         self.global_cooldown_until = 0.0
+        self.zoom_release_grace_until = 0.0
+        self.undo_draw_cooldown_until = 0.0
+        self._was_zoom_active = False
 
         self.last_recognized_ui_time = 0.0
         self.last_displayed_gesture = None
@@ -2415,12 +4064,45 @@ class WaveDesktopApp:
         self._bind_shortcuts()
 
         self._sync_camera_ui(cam_start_on)
+        self._sync_spotlight_ui(bool(self.config.get("spotlight_enabled", False)))
+        self._sync_zoom_lock_ui(bool(self.config.get("zoom_unlocked", False)))
         initial_tab = self.config.get("active_tab", "live")
         if initial_tab not in ("live", "settings"):
             initial_tab = "live"
         self.switch_tab(initial_tab)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.update_loop()
+
+    def _anchor_ink_to_slide(self, slide_num, clear_after=True):
+        if not self.air_canvas.has_ink:
+            return None
+        self.spotlight_overlay.hide_temporarily()
+        try:
+            crop_rect = SlideContextTracker.get_presentation_window_rect()
+            snap_path, used_bbox = self.air_canvas.capture_slide_snapshot(
+                slide_num, crop_rect=crop_rect, label="NOTE"
+            )
+        finally:
+            self.spotlight_overlay.restore_if_enabled()
+        if snap_path:
+            self.voice_notes.add_ink_snapshot_note(
+                slide_num, snap_path, bbox=used_bbox
+            )
+            if clear_after:
+                self.air_canvas.clear_all()
+        return snap_path
+
+    def _jump_to_specific_slide(self, target_n: int):
+        old_slide = self.slide_tracker.current_slide
+        self._anchor_ink_to_slide(old_slide, clear_after=True)
+        self.slide_tracker.set_slide(target_n)
+        self.os_dispatcher.execute_jump_to_slide(target_n, current_slide=old_slide)
+        self.voice_notes._update_slide_badge()
+        self._update_telemetry_card(
+            "Right Swipe", 99.0,
+            custom_action=f"Jumped to Slide #{target_n}",
+            custom_key=f"🔢 Slide #{target_n}"
+        )
 
     def _init_60s_telemetry_log(self):
         try:
@@ -2614,6 +4296,9 @@ class WaveDesktopApp:
         pills_frame = tk.Frame(self.telemetry_card, bg=self.BG_CARD)
         pills_frame.pack(side="right")
 
+        self.pill_bm_dot, self.pill_bm_val = self._create_status_pill(
+            pills_frame, "PIN:", "NONE", self.SLATE_500
+        )
         self.pill_slide_dot, self.pill_slide_val = self._create_status_pill(
             pills_frame, "SLIDE:", "1", self.BLUE_PRIMARY
         )
@@ -2632,7 +4317,7 @@ class WaveDesktopApp:
 
         self.pause_btn_frame = tk.Frame(
             self.footer_card, bg=self.PILL_BG, highlightthickness=1, highlightbackground=self.BORDER_LIGHT,
-            padx=10, pady=6, cursor="hand2"
+            padx=7, pady=6, cursor="hand2"
         )
         self.pause_btn_frame.pack(side="left")
         self.pause_btn_frame.bind("<Button-1>", lambda e: self.toggle_engine())
@@ -2640,85 +4325,119 @@ class WaveDesktopApp:
         self.pause_icon_lbl = tk.Label(
             self.pause_btn_frame, text="⏸", font=("Segoe UI", 9), fg=self.BLUE_PRIMARY, bg=self.PILL_BG, cursor="hand2"
         )
-        self.pause_icon_lbl.pack(side="left", padx=(0, 5))
+        self.pause_icon_lbl.pack(side="left", padx=(0, 3))
         self.pause_icon_lbl.bind("<Button-1>", lambda e: self.toggle_engine())
 
         self.pause_txt_lbl = tk.Label(
-            self.pause_btn_frame, text="Pause Engine", font=("Segoe UI", 9, "bold"), fg=self.SLATE_700, bg=self.PILL_BG, cursor="hand2"
+            self.pause_btn_frame, text="Pause", font=("Segoe UI", 9, "bold"), fg=self.SLATE_700, bg=self.PILL_BG, cursor="hand2"
         )
-        self.pause_txt_lbl.pack(side="left", padx=(0, 6))
+        self.pause_txt_lbl.pack(side="left")
         self.pause_txt_lbl.bind("<Button-1>", lambda e: self.toggle_engine())
-
-        space_keycap = tk.Label(
-            self.pause_btn_frame, text="✋ 1.2s", font=("Segoe UI", 8),
-            fg=self.SLATE_500, bg=self.BG_CARD, highlightthickness=1, highlightbackground=self.BORDER_LIGHT,
-            padx=5, pady=0, cursor="hand2"
-        )
-        space_keycap.pack(side="left")
-        space_keycap.bind("<Button-1>", lambda e: self.toggle_engine())
 
         self.cam_btn_frame = tk.Frame(
             self.footer_card, bg=self.PILL_BG, highlightthickness=1, highlightbackground=self.BORDER_LIGHT,
-            padx=10, pady=6, cursor="hand2"
+            padx=7, pady=6, cursor="hand2"
         )
-        self.cam_btn_frame.pack(side="left", padx=(8, 0))
+        self.cam_btn_frame.pack(side="left", padx=(5, 0))
         self.cam_btn_frame.bind("<Button-1>", lambda e: self.toggle_camera())
 
         self.cam_btn_icon = tk.Label(
             self.cam_btn_frame, text="📷", font=("Segoe UI", 9), fg=self.RED_TEXT, bg=self.PILL_BG, cursor="hand2"
         )
-        self.cam_btn_icon.pack(side="left", padx=(0, 5))
+        self.cam_btn_icon.pack(side="left", padx=(0, 3))
         self.cam_btn_icon.bind("<Button-1>", lambda e: self.toggle_camera())
 
         self.cam_btn_txt = tk.Label(
-            self.cam_btn_frame, text="Turn Off Camera", font=("Segoe UI", 9, "bold"), fg=self.SLATE_700, bg=self.PILL_BG, cursor="hand2"
+            self.cam_btn_frame, text="Cam Off", font=("Segoe UI", 9, "bold"), fg=self.SLATE_700, bg=self.PILL_BG, cursor="hand2"
         )
         self.cam_btn_txt.pack(side="left")
         self.cam_btn_txt.bind("<Button-1>", lambda e: self.toggle_camera())
 
+        self.zoom_lock_btn_frame = tk.Frame(
+            self.footer_card, bg=self.PILL_BG, highlightthickness=1, highlightbackground=self.BORDER_LIGHT,
+            padx=7, pady=6, cursor="hand2"
+        )
+        self.zoom_lock_btn_frame.pack(side="left", padx=(5, 0))
+        self.zoom_lock_btn_frame.bind("<Button-1>", lambda e: self._toggle_zoom_unlocked())
+
+        self.zoom_lock_btn_lbl = tk.Label(
+            self.zoom_lock_btn_frame, text="🔒 Zoom", font=("Segoe UI", 9, "bold"),
+            fg=self.SLATE_700, bg=self.PILL_BG, cursor="hand2"
+        )
+        self.zoom_lock_btn_lbl.pack(side="left")
+        self.zoom_lock_btn_lbl.bind("<Button-1>", lambda e: self._toggle_zoom_unlocked())
+
         self.voice_btn_frame = tk.Frame(
             self.footer_card, bg="#FEF9C3", highlightthickness=1, highlightbackground="#FDE047",
-            padx=10, pady=6, cursor="hand2"
+            padx=7, pady=6, cursor="hand2"
         )
-        self.voice_btn_frame.pack(side="left", padx=(8, 0))
-        self.voice_btn_frame.bind("<Button-1>", lambda e: self._toggle_voice_note_action())
+        self.voice_btn_frame.pack(side="left", padx=(5, 0))
+        self.voice_btn_frame.bind("<Button-1>", lambda e: self._toggle_voice_note_action(show_window=False))
 
         self.voice_btn_lbl = tk.Label(
-            self.voice_btn_frame, text="🎙️ Voice Note (✌️)", font=("Segoe UI", 9, "bold"),
+            self.voice_btn_frame, text="🎙️ Mic (✌️)", font=("Segoe UI", 9, "bold"),
             fg="#854D0E", bg="#FEF9C3", cursor="hand2"
         )
         self.voice_btn_lbl.pack(side="left")
-        self.voice_btn_lbl.bind("<Button-1>", lambda e: self._toggle_voice_note_action())
+        self.voice_btn_lbl.bind("<Button-1>", lambda e: self._toggle_voice_note_action(show_window=False))
 
-        self.jump_btn_frame = tk.Frame(
-            self.footer_card, bg=self.BLUE_LIGHT_BG, highlightthickness=1, highlightbackground="#BFDBFE",
-            padx=10, pady=6, cursor="hand2"
+        self.notes_win_btn_frame = tk.Frame(
+            self.footer_card, bg="#FEF9C3", highlightthickness=1, highlightbackground="#FACC15",
+            padx=7, pady=6, cursor="hand2"
         )
-        self.jump_btn_frame.pack(side="left", padx=(8, 0))
-        self.jump_btn_frame.bind("<Button-1>", lambda e: self._open_quick_slide_grid())
+        self.notes_win_btn_frame.pack(side="left", padx=(5, 0))
+        self.notes_win_btn_frame.bind("<Button-1>", lambda e: self.voice_notes.toggle_notes_window_visibility())
 
-        jump_lbl = tk.Label(
-            self.jump_btn_frame, text="🔢 Jump Slide", font=("Segoe UI", 9, "bold"),
-            fg=self.BLUE_PRIMARY, bg=self.BLUE_LIGHT_BG, cursor="hand2"
+        notes_win_lbl = tk.Label(
+            self.notes_win_btn_frame, text="📝 Session Log", font=("Segoe UI", 9, "bold"),
+            fg="#713F12", bg="#FEF9C3", cursor="hand2"
         )
-        jump_lbl.pack(side="left")
-        jump_lbl.bind("<Button-1>", lambda e: self._open_quick_slide_grid())
+        notes_win_lbl.pack(side="left")
+        notes_win_lbl.bind("<Button-1>", lambda e: self.voice_notes.toggle_notes_window_visibility())
 
-        self.clear_ink_btn = tk.Frame(
+        self.spotlight_btn_frame = tk.Frame(
             self.footer_card, bg=self.PILL_BG, highlightthickness=1, highlightbackground=self.BORDER_LIGHT,
-            padx=10, pady=6, cursor="hand2"
+            padx=7, pady=6, cursor="hand2"
         )
-        self.clear_ink_btn.pack(side="left", padx=(8, 0))
-        self.clear_ink_btn.bind("<Button-1>", lambda e: self.air_canvas.clear_all())
+        self.spotlight_btn_frame.pack(side="left", padx=(5, 0))
+        self.spotlight_btn_frame.bind("<Button-1>", lambda e: self.toggle_spotlight_on_drawn_ink())
 
-        clear_lbl = tk.Label(
-            self.clear_ink_btn, text="🧹 Clear Ink", font=("Segoe UI", 9, "bold"),
+        self.spotlight_btn_lbl = tk.Label(
+            self.spotlight_btn_frame, text="🔦 Spot", font=("Segoe UI", 9, "bold"),
             fg=self.SLATE_700, bg=self.PILL_BG, cursor="hand2"
         )
-        clear_lbl.pack(side="left")
-        clear_lbl.bind("<Button-1>", lambda e: self.air_canvas.clear_all())
+        self.spotlight_btn_lbl.pack(side="left")
+        self.spotlight_btn_lbl.bind("<Button-1>", lambda e: self.toggle_spotlight_on_drawn_ink())
 
-        tk.Frame(self.footer_card, bg=self.BORDER_LIGHT, width=1, height=20).pack(side="left", padx=10)
+        self.bm_btn_frame = tk.Frame(
+            self.footer_card, bg=self.BLUE_LIGHT_BG, highlightthickness=1, highlightbackground="#BFDBFE",
+            padx=7, pady=6, cursor="hand2"
+        )
+        self.bm_btn_frame.pack(side="left", padx=(5, 0))
+        self.bm_btn_frame.bind("<Button-1>", lambda e: self._handle_bookmark_command("pin_or_return"))
+
+        self.bm_btn_lbl = tk.Label(
+            self.bm_btn_frame, text="📌 Pin", font=("Segoe UI", 9, "bold"),
+            fg=self.BLUE_PRIMARY, bg=self.BLUE_LIGHT_BG, cursor="hand2"
+        )
+        self.bm_btn_lbl.pack(side="left")
+        self.bm_btn_lbl.bind("<Button-1>", lambda e: self._handle_bookmark_command("pin_or_return"))
+
+        self.undo_ink_btn = tk.Frame(
+            self.footer_card, bg=self.PILL_BG, highlightthickness=1, highlightbackground=self.BORDER_LIGHT,
+            padx=7, pady=6, cursor="hand2"
+        )
+        self.undo_ink_btn.pack(side="left", padx=(5, 0))
+        self.undo_ink_btn.bind("<Button-1>", lambda e: self._on_undo_ink_click())
+
+        undo_lbl = tk.Label(
+            self.undo_ink_btn, text="↩ Undo", font=("Segoe UI", 9, "bold"),
+            fg=self.SLATE_700, bg=self.PILL_BG, cursor="hand2"
+        )
+        undo_lbl.pack(side="left")
+        undo_lbl.bind("<Button-1>", lambda e: self._on_undo_ink_click())
+
+        tk.Frame(self.footer_card, bg=self.BORDER_LIGHT, width=1, height=20).pack(side="left", padx=6)
 
         tk.Label(
             self.footer_card, text="CONF: ", font=("Segoe UI", 8, "bold"),
@@ -2733,95 +4452,146 @@ class WaveDesktopApp:
 
         self.fps_footer_lbl = tk.Label(
             self.footer_card,
-            text="CAMERA FPS: --   |   LATENCY: -- ms   |   ZOOM: IDLE",
+            text="CAMERA FPS: --   |   LATENCY: -- ms   |   ZOOM: LOCKED",
             font=("Segoe UI", 8, "bold"),
             fg=self.SLATE_400, bg=self.BG_CARD
         )
         self.fps_footer_lbl.pack(side="right")
 
-    def _open_quick_slide_grid(self):
-        pop = tk.Toplevel(self.root)
-        pop.title("Jump to Any Slide (1 – 50+)")
-        pop.geometry("460x360")
-        pop.configure(bg="#FFFFFF")
-        pop.attributes("-topmost", True)
+    def _apply_voice_zoom_percent(self, target_pct: int):
+        res_msg = self.os_dispatcher.execute_zoom_percent(target_pct)
+        self._update_telemetry_card(
+            "Pinch In / Out", 99.0,
+            custom_action=res_msg,
+            custom_key=f"🔍 {target_pct}%"
+        )
 
-        tk.Label(
-            pop, text="🔢 Jump Directly to Any Slide",
-            font=("Segoe UI", 12, "bold"), fg="#0F172A", bg="#FFFFFF", pady=10
-        ).pack()
+    def _toggle_zoom_unlocked(self):
+        self._set_zoom_unlocked(not self.zoom_controller.unlocked)
 
-        tk.Label(
-            pop, text="Tip: You can also hold ✌️ Peace Sign and say 'Jump to slide 10'!",
-            font=("Segoe UI", 8, "bold"), fg="#136DEC", bg="#E8F1FD", padx=10, pady=4
-        ).pack(fill="x", padx=20, pady=(0, 8))
+    def _set_zoom_unlocked(self, unlocked: bool):
+        self.zoom_controller.set_unlocked(unlocked)
+        self.config["zoom_unlocked"] = bool(unlocked)
+        self.ipc_config.save(self.config)
+        self._sync_zoom_lock_ui(bool(unlocked))
+        self._update_telemetry_card(
+            "Pinch In / Out", 99.0,
+            custom_action="Zoom UNLOCKED (Pinch or say 'Zoom 200')" if unlocked else "Zoom LOCKED (Swipes Protected)",
+            custom_key="🔓 Zoom ON" if unlocked else "🔒 Zoom Locked"
+        )
 
-        entry_row = tk.Frame(pop, bg="#FFFFFF")
-        entry_row.pack(pady=(0, 10))
-        tk.Label(entry_row, text="Enter Slide #: ", font=("Segoe UI", 9, "bold"), bg="#FFFFFF").pack(side="left")
-        num_var = tk.StringVar()
-        ent = tk.Entry(entry_row, textvariable=num_var, width=8, font=("Segoe UI", 11, "bold"), justify="center")
-        ent.pack(side="left", padx=6)
-        ent.focus_set()
+    def _sync_zoom_lock_ui(self, unlocked: bool):
+        if not hasattr(self, "zoom_lock_btn_lbl"):
+            return
+        if unlocked:
+            self.zoom_lock_btn_frame.configure(bg="#DCFCE7", highlightbackground="#16A34A")
+            self.zoom_lock_btn_lbl.configure(text="🔓 Zoom ON", fg="#15803D", bg="#DCFCE7")
+        else:
+            self.zoom_lock_btn_frame.configure(bg=self.PILL_BG, highlightbackground=self.BORDER_LIGHT)
+            self.zoom_lock_btn_lbl.configure(text="🔒 Zoom", fg=self.SLATE_700, bg=self.PILL_BG)
 
-        def _do_jump(target_n):
-            try:
-                n = max(1, int(target_n))
-            except Exception:
-                return
-            pop.destroy()
-            old_slide = self.slide_tracker.current_slide
-            self.slide_tracker.set_slide(n)
-            self.os_dispatcher.execute_jump_to_slide(n, current_slide=old_slide)
+    def _refresh_bookmark_pills(self):
+        q_list = list(self.slide_tracker.bookmark_queue)
+        if q_list:
+            self.pill_bm_dot.configure(fg=self.BLUE_PRIMARY)
+            self.pill_bm_val.configure(text=f" {','.join(str(x) for x in q_list)}")
+            self.bm_btn_lbl.configure(text=f"↩ #{q_list[0]}")
+        else:
+            self.pill_bm_dot.configure(fg=self.SLATE_500)
+            self.pill_bm_val.configure(text=" NONE")
+            self.bm_btn_lbl.configure(text="📌 Pin")
+
+    def _handle_bookmark_command(self, action: str):
+        if action == "pin" or (action == "pin_or_return" and not self.slide_tracker.bookmark_queue):
+            pinned = self.slide_tracker.enqueue_bookmark_slide()
+            q_str = " → ".join(f"#{x}" for x in self.slide_tracker.bookmark_queue)
+            self._refresh_bookmark_pills()
+            self.voice_notes.log_bookmark_event(f"Pinned Slide #{pinned} (Queue: {q_str})", pinned)
             self._update_telemetry_card(
                 "Right Swipe", 99.0,
-                custom_action=f"Jumped to Slide {n}",
-                custom_key=f"🔢 Slide {n}"
+                custom_action=f"Pinned Slide #{pinned} (Queue: {q_str})",
+                custom_key=f"📌 Pin #{pinned}"
+            )
+        else:
+            target = self.slide_tracker.pop_next_bookmark_slide()
+            self._refresh_bookmark_pills()
+            if target is not None:
+                self._jump_to_specific_slide(target)
+                rem_q = list(self.slide_tracker.bookmark_queue)
+                rem_txt = f" (Next in queue: #{rem_q[0]})" if rem_q else " (Queue empty)"
+                self.voice_notes.log_bookmark_event(f"Returned to Slide #{target}{rem_txt}", target)
+        self.voice_notes._update_slide_badge()
+
+    def toggle_spotlight_on_drawn_ink(self):
+        """Toggles borderless Spotlight centered on drawn ink ON when OFF, and OFF when ON."""
+        currently_on = bool(self.spotlight_overlay.enabled or self.config.get("spotlight_enabled", False))
+        new_flag = not currently_on
+        self.config["spotlight_enabled"] = new_flag
+        self.ipc_config.save(self.config)
+        if new_flag:
+            ink_center = self.air_canvas.get_ink_center()
+            self.spotlight_overlay.set_enabled(True, center_override=ink_center)
+            self._update_telemetry_card(
+                "Index Finger Point", 99.0,
+                custom_action="Focus Spotlight ON (Say 'focus' again to exit)",
+                custom_key="🔦 Focus ON"
+            )
+        else:
+            self._spot_dragging = False
+            self.spotlight_overlay.set_enabled(False)
+            self._update_telemetry_card(
+                "Index Finger Point", 99.0,
+                custom_action="Focus Spotlight OFF",
+                custom_key="🔦 Focus OFF"
+            )
+        self._sync_spotlight_ui(new_flag)
+
+    def _sync_spotlight_ui(self, is_on: bool):
+        if hasattr(self, "spotlight_btn_lbl"):
+            if is_on:
+                self.spotlight_btn_frame.configure(bg="#DBEAFE", highlightbackground="#2563EB")
+                self.spotlight_btn_lbl.configure(text="🔦 Spot ON", fg="#1D4ED8", bg="#DBEAFE")
+            else:
+                self.spotlight_btn_frame.configure(bg=self.PILL_BG, highlightbackground=self.BORDER_LIGHT)
+                self.spotlight_btn_lbl.configure(text="🔦 Spot", fg=self.SLATE_700, bg=self.PILL_BG)
+        if hasattr(self, "spotlight_toggle"):
+            self.spotlight_toggle.configure(
+                image=self.assets["toggle_on"] if is_on else self.assets["toggle_off"]
             )
 
-        ent.bind("<Return>", lambda e: _do_jump(num_var.get()))
-        tk.Button(
-            entry_row, text="Go", font=("Segoe UI", 9, "bold"), bg="#136DEC", fg="#FFFFFF",
-            padx=12, relief="flat", cursor="hand2", command=lambda: _do_jump(num_var.get())
-        ).pack(side="left")
-
-        grid_frame = tk.Frame(pop, bg="#FFFFFF", padx=18)
-        grid_frame.pack(fill="both", expand=True)
-        for idx in range(1, 31):
-            r, c = divmod(idx - 1, 6)
-            is_curr = (idx == self.slide_tracker.current_slide)
-            btn = tk.Label(
-                grid_frame, text=str(idx), width=4, pady=5,
-                font=("Segoe UI", 9, "bold"),
-                bg="#136DEC" if is_curr else "#F1F5F9",
-                fg="#FFFFFF" if is_curr else "#0F172A",
-                cursor="hand2"
-            )
-            btn.grid(row=r, column=c, padx=4, pady=4)
-            btn.bind("<Button-1>", lambda e, sn=idx: _do_jump(sn))
+    def _on_undo_ink_click(self):
+        self.air_canvas.undo_last_stroke()
+        self.undo_draw_cooldown_until = time.time() + 1.15
+        self.draw_arm_start = 0.0
+        self._update_telemetry_card(
+            "Index Finger Point", 99.0,
+            custom_action="Undid Last Drawing Stroke",
+            custom_key="↩ Undo"
+        )
 
     def _sync_voice_btn_ui(self, is_listening):
         if not hasattr(self, "voice_btn_lbl"):
             return
         if is_listening:
             self.voice_btn_frame.configure(bg="#FEE2E2", highlightbackground="#EF4444")
-            self.voice_btn_lbl.configure(text="⏹ Stop Mic (✌️)", fg="#DC2626", bg="#FEE2E2")
+            self.voice_btn_lbl.configure(text="⏹ Mic ON", fg="#DC2626", bg="#FEE2E2")
         else:
             self.voice_btn_frame.configure(bg="#FEF9C3", highlightbackground="#FDE047")
-            self.voice_btn_lbl.configure(text="🎙️ Voice Note (✌️)", fg="#854D0E", bg="#FEF9C3")
+            self.voice_btn_lbl.configure(text="🎙️ Mic (✌️)", fg="#854D0E", bg="#FEF9C3")
 
-    def _toggle_voice_note_action(self):
+    def _toggle_voice_note_action(self, show_window=False):
         started = self.voice_notes.toggle_continuous_listening(
             on_phrase_callback=lambda txt: self._update_telemetry_card(
                 "Open Palm", 99.5,
-                custom_action=f"Slide {self.slide_tracker.current_slide} Updated",
+                custom_action=f"Slide {self.slide_tracker.current_slide} Logged",
                 custom_key="🎙️ Voice AI"
-            )
+            ),
+            show_window=show_window,
         )
         if started:
             self._update_telemetry_card(
                 "Open Palm", 99.0,
-                custom_action="Continuous Note Recording / Instant Command Spotter Active",
+                custom_action="Background Session Mic Active",
                 custom_key="🔴 Mic Active"
             )
             self.live_gesture_title.configure(text="Hands-Free Voice AI (✌️)")
@@ -2831,16 +4601,16 @@ class WaveDesktopApp:
                 custom_action="Voice Mic Stopped",
                 custom_key="✓ Saved"
             )
-            self.live_gesture_title.configure(text="Voice Notes Saved (✌️)")
+            self.live_gesture_title.configure(text="Session Log Saved (✌️)")
 
     def _create_status_pill(self, parent, prefix, value, dot_color):
         pill = tk.Frame(
             parent, bg=self.PILL_BG, highlightthickness=1, highlightbackground=self.BORDER_LIGHT,
-            padx=10, pady=4
+            padx=9, pady=4
         )
-        pill.pack(side="left", padx=(8, 0))
+        pill.pack(side="left", padx=(6, 0))
         dot = tk.Label(pill, text="●", font=("Segoe UI", 7), fg=dot_color, bg=self.PILL_BG)
-        dot.pack(side="left", padx=(0, 4))
+        dot.pack(side="left", padx=(0, 3))
         tk.Label(pill, text=prefix, font=("Segoe UI", 8, "bold"), fg=self.SLATE_500, bg=self.PILL_BG).pack(side="left")
         val = tk.Label(pill, text=f" {value}", font=("Segoe UI", 8, "bold"), fg=self.SLATE_900, bg=self.PILL_BG)
         val.pack(side="left")
@@ -2876,6 +4646,9 @@ class WaveDesktopApp:
         return "draw"
 
     def _on_video_mouse_hover(self, event):
+        if self.config.get("spotlight_enabled", False):
+            self.video_label.configure(cursor="fleur")
+            return
         if not self.config.get("enable_roi_optional", False):
             self.video_label.configure(cursor="")
             return
@@ -2899,6 +4672,10 @@ class WaveDesktopApp:
         self.video_label.configure(cursor=cursor_map.get(mode, ""))
 
     def _on_video_mouse_down(self, event):
+        if self.config.get("spotlight_enabled", False):
+            self._spot_dragging = True
+            self.spotlight_overlay.move_to_screen_pos(event.x_root, event.y_root)
+            return
         if not self.config.get("enable_roi_optional", False):
             return
         w = max(self.video_card.winfo_width(), 1)
@@ -2911,6 +4688,9 @@ class WaveDesktopApp:
         self.roi_orig_bounds = list(self.config.get("roi_bounds", [0.16, 0.10, 0.84, 0.90]))
 
     def _on_video_mouse_drag(self, event):
+        if self._spot_dragging and self.config.get("spotlight_enabled", False):
+            self.spotlight_overlay.move_to_screen_pos(event.x_root, event.y_root)
+            return
         if not self.roi_drag_mode or not self.config.get("enable_roi_optional", False):
             return
         w = max(self.video_card.winfo_width(), 1)
@@ -2953,6 +4733,7 @@ class WaveDesktopApp:
         self.config["roi_bounds"] = new_b
 
     def _on_video_mouse_up(self, event):
+        self._spot_dragging = False
         if self.roi_drag_mode is not None:
             self.roi_drag_mode = None
             self.ipc_config.save(self.config)
@@ -3007,7 +4788,7 @@ class WaveDesktopApp:
 
         vc_head = tk.Frame(video_card, bg=self.BG_CARD)
         vc_head.pack(fill="x", pady=(0, 4))
-        tk.Label(vc_head, text="VISION ENGINE, ROI & PHYSICAL CLICKER REPLACEMENT CONTROLS", font=("Segoe UI", 9, "bold"), fg=self.BLUE_PRIMARY, bg=self.BG_CARD).pack(side="left")
+        tk.Label(vc_head, text="VISION ENGINE, ZOOM LOCK & SPOTLIGHT CONTROLS", font=("Segoe UI", 9, "bold"), fg=self.BLUE_PRIMARY, bg=self.BG_CARD).pack(side="left")
 
         self.live_lat_badge = tk.Label(vc_head, text="Pipeline Latency: -- ms", font=("Consolas", 8, "bold"), fg=self.GREEN_TEXT, bg=self.GREEN_BG, padx=8, pady=2)
         self.live_lat_badge.pack(side="right")
@@ -3033,8 +4814,8 @@ class WaveDesktopApp:
         tk.Label(v_row1, text="AI Tracking Model Complexity", font=("Segoe UI", 9, "bold"), fg=self.SLATE_900, bg=self.BG_CARD).pack(side="left")
         self._create_info_badge(
             v_row1,
-            "Async 45+ FPS MediaPipe Thread (Lite vs. Full)",
-            "Runs MediaPipe in a dedicated background thread so UI rendering never slows down hand tracking."
+            "Async MediaPipe Thread (Lite vs. Full)",
+            "Full mode processes at 640x480 for better distant hand tracking (5m-10m)."
         )
 
         mp_btn_box = tk.Frame(v_row1, bg=self.BG_CARD)
@@ -3059,6 +4840,22 @@ class WaveDesktopApp:
         self.btn_comp_full.pack(side="left")
         self.btn_comp_full.bind("<Button-1>", lambda e: self._set_model_complexity(1))
 
+        v_row_spot = tk.Frame(video_card, bg=self.BG_CARD)
+        v_row_spot.pack(fill="x", pady=2)
+        tk.Label(v_row_spot, text="Spotlight Focus on Drawn Ink (Voice: exact word 'focus')", font=("Segoe UI", 9, "bold"), fg=self.SLATE_900, bg=self.BG_CARD).pack(side="left")
+        self._create_info_badge(
+            v_row_spot,
+            "Spotlight Focus Overlay",
+            "Centers soft spotlight focus on your drawn ink when you click Spot or say 'focus' (drag mouse to move, say 'focus' again to exit)."
+        )
+        self.spotlight_toggle = tk.Label(
+            v_row_spot,
+            image=self.assets["toggle_on"] if self.config.get("spotlight_enabled", False) else self.assets["toggle_off"],
+            bg=self.BG_CARD, cursor="hand2"
+        )
+        self.spotlight_toggle.pack(side="right")
+        self.spotlight_toggle.bind("<Button-1>", lambda e: self._on_settings_spotlight_toggle())
+
         v_row_roi = tk.Frame(video_card, bg=self.BG_CARD)
         v_row_roi.pack(fill="x", pady=2)
         tk.Label(v_row_roi, text="Presenter Region of Interest (ROI) Focus Zone", font=("Segoe UI", 9, "bold"), fg=self.SLATE_900, bg=self.BG_CARD).pack(side="left")
@@ -3082,40 +4879,6 @@ class WaveDesktopApp:
         )
         reset_roi_btn.pack(side="right", padx=(0, 12))
         reset_roi_btn.bind("<Button-1>", lambda e: self.reset_roi_bounds())
-
-        v_row_draw = tk.Frame(video_card, bg=self.BG_CARD)
-        v_row_draw.pack(fill="x", pady=2)
-        tk.Label(v_row_draw, text="Closed Fist (✊ 0.8s): Screen Blackout ('B')  |  Thumbs Up (👍 1.0s): Enter/Exit Slideshow", font=("Segoe UI", 9, "bold"), fg=self.SLATE_900, bg=self.BG_CARD).pack(side="left")
-        self._create_info_badge(
-            v_row_draw,
-            "Platform-Adaptive Slideshow & Screen Blackout",
-            "• Automatically detects Canva (Ctrl+Alt+P), Google Slides (Ctrl+F5), PowerPoint (F5), and PDFs (Ctrl+L)!\n"
-            "• Hold Thumbs Up (👍 1.0s) to Enter/Exit Slideshow; hold Closed Fist (✊ 0.8s) to Blackout Screen ('B')."
-        )
-        self.fist_toggle = tk.Label(
-            v_row_draw,
-            image=self.assets["toggle_on"] if self.config.get("enable_blackout_fist", True) else self.assets["toggle_off"],
-            bg=self.BG_CARD, cursor="hand2"
-        )
-        self.fist_toggle.pack(side="right")
-        self.fist_toggle.bind("<Button-1>", lambda e: self._toggle_boolean_setting("enable_blackout_fist", self.fist_toggle))
-
-        v_row_voice = tk.Frame(video_card, bg=self.BG_CARD)
-        v_row_voice.pack(fill="x", pady=2)
-        tk.Label(v_row_voice, text="Continuous Recording & Instant Voice Slide Jump (✌️ Peace Sign)", font=("Segoe UI", 9, "bold"), fg=self.SLATE_900, bg=self.BG_CARD).pack(side="left")
-        self._create_info_badge(
-            v_row_voice,
-            "Unbroken Speech Recording & Universal Slide Jump",
-            "• Say 'Jump to slide 10': Jumps immediately across ANY presentation software.\n"
-            "• Speak continuously: Captures from your default mic in memory and tags Important, Remember, Slide, Gesture, and Exam notes automatically."
-        )
-        self.voice_toggle = tk.Label(
-            v_row_voice,
-            image=self.assets["toggle_on"] if self.config.get("enable_voice_notes", True) else self.assets["toggle_off"],
-            bg=self.BG_CARD, cursor="hand2"
-        )
-        self.voice_toggle.pack(side="right")
-        self.voice_toggle.bind("<Button-1>", lambda e: self._toggle_boolean_setting("enable_voice_notes", self.voice_toggle))
 
         v_row2 = tk.Frame(video_card, bg=self.BG_CARD)
         v_row2.pack(fill="x", pady=2)
@@ -3195,6 +4958,12 @@ class WaveDesktopApp:
                 "desc": desc_lbl
             }
 
+    def _on_settings_spotlight_toggle(self):
+        self.toggle_spotlight_on_drawn_ink()
+        self.spotlight_toggle.configure(
+            image=self.assets["toggle_on"] if self.config.get("spotlight_enabled", False) else self.assets["toggle_off"]
+        )
+
     @classmethod
     def _get_dynamic_action_summary(cls, gesture_name, mapped_val):
         low = str(mapped_val).lower()
@@ -3210,8 +4979,6 @@ class WaveDesktopApp:
             return "Zoom Slide"
         elif "key l" in low or low == "l":
             return "Laser Pointer / Air-Draw (Key L)"
-        elif "key b" in low or low == "b":
-            return "Blackout Screen (Key B)"
         elif "key " in low:
             ch = low.replace("key ", "").strip().upper()
             return f"Custom Shortcut (Key {ch})"
@@ -3220,21 +4987,21 @@ class WaveDesktopApp:
     @classmethod
     def _get_dynamic_row_description(cls, gesture_name, mapped_val):
         if gesture_name == "Open Palm":
-            return "Pause Engine & Clear Ink — Hold Open Palm (1.2s) to toggle recognition"
+            return "Pause Engine & Wipe+Save Ink — Hold Open Palm (1.2s) to toggle recognition"
         if gesture_name == "Pinch In / Out":
-            return "Zoom Slide — Spread (+) or Pinch (-) like a tablet"
+            return "Zoom Slide — Unlock first (4-finger hold / button / 'Unlock zoom'), then Pinch or say 'Zoom 200'"
 
         low = str(mapped_val).lower()
         if gesture_name in ("Right Swipe", "Left Swipe"):
             if "right" in low:
-                return "Next Slide — Fires Right Arrow once per swipe (return hand to center to re-arm)"
+                return "Next Slide — Fires Right Arrow once per swipe (auto-scaled for 5m-10m+ range)"
             elif "left" in low:
-                return "Previous Slide — Fires Left Arrow once per swipe (return hand to center to re-arm)"
+                return "Previous Slide — Fires Left Arrow once per swipe (auto-scaled for 5m-10m+ range)"
             else:
                 return f"Custom Action ({mapped_val}) — Fires once per swipe (return hand to center to re-arm)"
 
         if "draw" in low or "key l" in low or low == "l":
-            return "Air-Draw & Laser — Hold upright (0.28s) to lock Catmull-Rom spline pen onto fingertip"
+            return "Air-Draw & Laser — Hold pointer finger up (0.25s) to draw; fold/hide finger to stop"
         elif "right" in low:
             return "Next Slide — Triggers Right Arrow shortcut"
         elif "left" in low:
@@ -3272,6 +5039,25 @@ class WaveDesktopApp:
             cv2.FONT_HERSHEY_SIMPLEX, 0.50, color, 2, cv2.LINE_AA
         )
 
+    def _reset_all_gesture_holds(self):
+        self.zoom_controller.reset_active_session()
+        self.vision_engine.reset_tracking()
+        self.vision_engine.swipe_latched = False
+        self.vision_engine.thumb_latched = False
+        self.vision_engine.peace_latched = False
+        self.vision_engine.undo_latched = False
+        self.vision_engine.star_latched = False
+        self.vision_engine.zoom_lock_latched = False
+        self.palm_hold_start = 0.0
+        self.zoom_lock_hold_start = 0.0
+        self.peace_hold_start = 0.0
+        self.thumb_hold_start = 0.0
+        self.undo_hold_start = 0.0
+        self.star_hold_start = 0.0
+        self.draw_arm_start = 0.0
+        self._palm_ink_anchored_this_hold = False
+        self.air_canvas.lift_pen()
+
     def toggle_camera(self):
         new_cam_state = not self.config.get("camera_enabled", True)
         self.config["camera_enabled"] = new_cam_state
@@ -3279,14 +5065,7 @@ class WaveDesktopApp:
         self.cam_stream.set_camera_enabled(new_cam_state)
         self.cached_landmarks = None
         self.cached_hand_score = 0.0
-        self.zoom_controller.reset()
-        self.vision_engine.reset_tracking()
-        self.vision_engine.swipe_latched = False
-        self.vision_engine.thumb_latched = False
-        self.vision_engine.peace_latched = False
-        self.vision_engine.fist_latched = False
-        self.draw_arm_start = 0.0
-        self.air_canvas.lift_pen()
+        self._reset_all_gesture_holds()
         self.cam_off_rendered = False
         self._sync_camera_ui(new_cam_state)
 
@@ -3296,18 +5075,18 @@ class WaveDesktopApp:
         if cam_on:
             self.cam_dot.configure(fg=self.GREEN_TEXT)
             self.cam_txt.configure(text="CAM ACTIVE", fg=self.SLATE_700)
-            self.cam_btn_txt.configure(text="Turn Off Camera")
+            self.cam_btn_txt.configure(text="Cam Off")
             self.cam_btn_icon.configure(fg=self.RED_TEXT)
         else:
             self.cam_dot.configure(fg=self.RED_TEXT)
             self.cam_txt.configure(text="CAM OFF (CLICK TO START)", fg=self.RED_TEXT)
             self.pill_hand_dot.configure(fg=self.SLATE_400)
             self.pill_hand_val.configure(text=" NONE")
-            self.cam_btn_txt.configure(text="Turn On Camera")
+            self.cam_btn_txt.configure(text="Cam On")
             self.cam_btn_icon.configure(fg=self.GREEN_TEXT)
             self.confidence_val_lbl.configure(text="0.0%", fg=self.SLATE_400)
             self.recognized_badge.configure(text=" STANDBY ", fg=self.SLATE_500, bg=self.PILL_BG)
-            self.fps_footer_lbl.configure(text="CAMERA: OFF   |   LATENCY: 0.0 ms   |   ZOOM: IDLE")
+            self.fps_footer_lbl.configure(text="CAMERA: OFF   |   LATENCY: 0.0 ms   |   ZOOM: LOCKED")
             self.live_lat_badge.configure(text="Camera Off (0.0 ms)")
 
     def _render_camera_off_placeholder(self):
@@ -3318,7 +5097,7 @@ class WaveDesktopApp:
         cv2.circle(canvas, (cx, cy - 28), 38, (65, 51, 35), -1, cv2.LINE_AA)
         cv2.putText(canvas, "CAMERA TURNED OFF", (cx - 165, cy + 40),
                     cv2.FONT_HERSHEY_DUPLEX, 0.95, (248, 250, 252), 2, cv2.LINE_AA)
-        cv2.putText(canvas, "Click 'Turn On Camera' to resume live video feed", (cx - 215, cy + 75),
+        cv2.putText(canvas, "Click 'Cam On' to resume live video feed", (cx - 195, cy + 75),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.55, (148, 163, 184), 1, cv2.LINE_AA)
         rgb = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB)
         self.tk_video_img = ImageTk.PhotoImage(image=Image.fromarray(rgb))
@@ -3431,14 +5210,7 @@ class WaveDesktopApp:
         new_state = not self.config.get("recognition_enabled", True)
         self.config["recognition_enabled"] = new_state
         self.ipc_config.save(self.config)
-        self.zoom_controller.reset()
-        self.vision_engine.reset_tracking()
-        self.vision_engine.swipe_latched = False
-        self.vision_engine.thumb_latched = False
-        self.vision_engine.peace_latched = False
-        self.vision_engine.fist_latched = False
-        self.draw_arm_start = 0.0
-        self.air_canvas.lift_pen()
+        self._reset_all_gesture_holds()
         self._sync_engine_ui(new_state)
 
     def _sync_engine_ui(self, is_on):
@@ -3446,12 +5218,12 @@ class WaveDesktopApp:
         if is_on:
             self.pill_mode_dot.configure(fg=self.GREEN_TEXT)
             self.pill_mode_val.configure(text=" ON")
-            self.pause_txt_lbl.configure(text="Pause Engine")
+            self.pause_txt_lbl.configure(text="Pause")
             self.pause_icon_lbl.configure(text="⏸", fg=self.BLUE_PRIMARY)
         else:
             self.pill_mode_dot.configure(fg="#EF4444")
             self.pill_mode_val.configure(text=" OFF")
-            self.pause_txt_lbl.configure(text="Resume Engine")
+            self.pause_txt_lbl.configure(text="Resume")
             self.pause_icon_lbl.configure(text="▶", fg=self.GREEN_TEXT)
 
     def toggle_gesture_row(self, gesture):
@@ -3476,7 +5248,7 @@ class WaveDesktopApp:
             initialfile="wave_mappings_export.json"
         )
         if path:
-            with open(path, "w") as f:
+            with open(path, "w", encoding="utf-8") as f:
                 json.dump(self.config, f, indent=4)
             messagebox.showinfo("WAVE Export", f"Configuration exported successfully to:\n{path}")
 
@@ -3510,7 +5282,7 @@ class WaveDesktopApp:
             tag = "PINCH IN (ZOOM OUT -)"
         else:
             line_color = (0, 180, 255)
-            tag = "PINCH LOCKED"
+            tag = "PINCH READY"
 
         cv2.line(img, pt_thumb, pt_index, line_color, 4, cv2.LINE_AA)
         cv2.circle(img, pt_thumb, 9, line_color, -1, cv2.LINE_AA)
@@ -3551,13 +5323,7 @@ class WaveDesktopApp:
         try:
             now_tick = time.time()
             if (now_tick - self.last_loop_tick_time) > 1.5:
-                self.vision_engine.reset_tracking()
-                self.zoom_controller.reset()
-                self.palm_hold_start = 0.0
-                self.peace_hold_start = 0.0
-                self.thumb_hold_start = 0.0
-                self.fist_hold_start = 0.0
-                self.draw_arm_start = 0.0
+                self._reset_all_gesture_holds()
             self.last_loop_tick_time = now_tick
 
             if self.roi_drag_mode is None:
@@ -3581,28 +5347,28 @@ class WaveDesktopApp:
                 self.last_processed_cam_id = cam_frame_id
                 self.frame_count += 1
 
-                recognition_on = self.config.get("recognition_enabled", True)
+                recognition_on = bool(self.config.get("recognition_enabled", True))
                 self._sync_engine_ui(recognition_on)
 
                 self.cached_landmarks, self.cached_hand_score, mean_lat = self.async_tracker.get_latest()
 
                 active_title = self.os_dispatcher._get_active_window_title()
-                s_num, _, _ = self.slide_tracker.get_live_slide_info(active_title)
+                s_num, deck_t, _ = self.slide_tracker.get_live_slide_info(active_title)
+                self.knowledge_base.set_deck_title(deck_t)
                 self.pill_slide_val.configure(text=f" {s_num}")
                 self.voice_notes._update_slide_badge()
 
-                hand_detected = self.cached_landmarks is not None
+                hand_detected = (self.cached_landmarks is not None) and (self.cached_hand_score >= 0.72)
                 now_time = time.time()
-                swipe_cooldown = max(float(self.config.get("swipe_cooldown", 0.55)), 0.45)
-                zoom_sens = float(self.config.get("zoom_sensitivity", 0.042))
+                swipe_cooldown = max(float(self.config.get("swipe_cooldown", 0.85)), 0.80)
+                zoom_sens = float(self.config.get("zoom_sensitivity", 0.026))
                 roi_enabled = bool(self.config.get("enable_roi_optional", False))
                 roi_bounds = self.config.get("roi_bounds", [0.16, 0.10, 0.84, 0.90])
 
                 if is_live_tab:
                     card_w = max(self.video_card.winfo_width(), 860)
                     card_h = max(self.video_card.winfo_height(), 460)
-                    
-                    # [OPTIMIZATION] Resize the frame BEFORE applying CLAHE to save CPU cycles
+
                     display_frame = cv2.resize(raw_frame, (card_w, card_h), interpolation=cv2.INTER_NEAREST)
                     if self.config.get("low_light_clahe", False):
                         display_frame = self._apply_clahe_low_light(display_frame)
@@ -3617,6 +5383,10 @@ class WaveDesktopApp:
                     if is_live_tab and roi_enabled and display_frame is not None:
                         self._draw_roi_overlay(display_frame, card_w, card_h, inside_roi=True)
 
+                    if self._was_zoom_active:
+                        self.zoom_release_grace_until = now_time + 0.45
+                        self._was_zoom_active = False
+
                     self.air_canvas.step_grace_or_lift()
                     self.pill_hand_dot.configure(fg=self.SLATE_400)
                     self.pill_hand_val.configure(text=" NONE")
@@ -3624,17 +5394,7 @@ class WaveDesktopApp:
                     self.live_conf_ema.reset()
                     self.confidence_val_lbl.configure(text="0.0%", fg=self.SLATE_400)
                     self.recognized_badge.configure(text=" STANDBY ", fg=self.SLATE_500, bg=self.PILL_BG)
-                    self.zoom_controller.reset()
-                    self.vision_engine.reset_tracking()
-                    self.vision_engine.swipe_latched = False
-                    self.vision_engine.thumb_latched = False
-                    self.vision_engine.peace_latched = False
-                    self.vision_engine.fist_latched = False
-                    self.palm_hold_start = 0.0
-                    self.peace_hold_start = 0.0
-                    self.thumb_hold_start = 0.0
-                    self.fist_hold_start = 0.0
-                    self.draw_arm_start = 0.0
+                    self._reset_all_gesture_holds()
                 else:
                     in_safe_margin = self.vision_engine.is_within_safe_frame_margin(self.cached_landmarks)
                     in_presenter_roi = (
@@ -3652,14 +5412,8 @@ class WaveDesktopApp:
                     else:
                         self.pill_hand_dot.configure(fg=self.AMBER_TEXT)
                         self.pill_hand_val.configure(text=" OUTSIDE ROI")
-                        self.zoom_controller.reset()
-                        self.vision_engine.reset_tracking()
-                        self.vision_engine.swipe_latched = False
-                        self.vision_engine.thumb_latched = False
-                        self.vision_engine.peace_latched = False
-                        self.vision_engine.fist_latched = False
-                        self.draw_arm_start = 0.0
-                        self.air_canvas.lift_pen()
+                        self._was_zoom_active = False
+                        self._reset_all_gesture_holds()
 
                     wrist = self.cached_landmarks.landmark[0]
                     thumb_tip = self.cached_landmarks.landmark[4]
@@ -3680,175 +5434,254 @@ class WaveDesktopApp:
                     pt_thumb = (int(thumb_tip.x * card_w), int(thumb_tip.y * card_h))
 
                     gesture_states = self.config.get("gesture_states", {})
-                    
-                    # [OPTIMIZATION] Strict State Isolation: if drawing or zooming, disable swiping completely to avoid "Talking Hands" false triggers
-                    if self.air_canvas.is_drawing_active or self.zoom_controller.state != TabletPinchZoomController.STATE_IDLE:
-                        norm_vel_x, velocity_swipe, vel_conf = 0.0, None, 0.0
-                        static_dir_gesture, dir_banner, dir_conf = None, "ACTION LOCKED (DRAW/ZOOM)", 0.0
-                    else:
-                        norm_vel_x, velocity_swipe, vel_conf = self.vision_engine.compute_velocity_and_swipe(
-                            self.cached_landmarks, now_time, mp_hand_score=self.cached_hand_score
-                        )
-                        static_dir_gesture, dir_banner, dir_conf = self.vision_engine.detect_static_direction_pose(
-                            self.cached_landmarks, mp_hand_score=self.cached_hand_score
-                        )
-
-                    if static_dir_gesture is None and velocity_swipe is None and abs(norm_vel_x) < 0.85:
-                        self.vision_engine.swipe_latched = False
-
-                    if not in_presenter_roi:
-                        self.direction_banner_text = "STATUS: OUTSIDE ROI (BACKGROUND IGNORED)"
-                    elif not in_safe_margin:
-                        self.direction_banner_text = "STATUS: EDGE BORDER (SAFE GUARD)"
-                    elif now_time < self.global_cooldown_until:
-                        rem_cd = max(0.0, self.global_cooldown_until - now_time)
-                        self.direction_banner_text = f"ACTION LOCKED — WAIT ({rem_cd:.1f}s)"
-                    else:
-                        self.direction_banner_text = dir_banner
-
-                    if (now_time - self.last_recognized_ui_time) > 0.60 and self.zoom_controller.state == TabletPinchZoomController.STATE_IDLE:
-                        self.recognized_badge.configure(text=" STANDBY ", fg=self.SLATE_500, bg=self.PILL_BG)
-
-                    is_peace = (
-                        self.config.get("enable_voice_notes", True) and
-                        abs(norm_vel_x) < 1.20 and
-                        self.vision_engine.is_peace_voice_gesture(self.cached_landmarks)
+                    zoom_enabled = (
+                        self.config.get("enable_zoom_optional", True) and
+                        gesture_states.get("Pinch In / Out", True) and
+                        self.zoom_controller.unlocked
                     )
-                    if not is_peace:
-                        self.vision_engine.peace_latched = False
 
-                    is_closed_fist = (
-                        self.config.get("enable_blackout_fist", True) and
-                        abs(norm_vel_x) < 0.80 and
-                        self.vision_engine.is_closed_fist_blackout_gesture(self.cached_landmarks)
-                    )
-                    if not is_closed_fist:
-                        self.vision_engine.fist_latched = False
-                        self.fist_hold_start = 0.0
-
-                    is_thumbs_up = (
-                        self.config.get("enable_slideshow_launch", True) and
-                        not is_closed_fist and
-                        abs(norm_vel_x) < 0.80 and
-                        self.vision_engine.is_thumbs_up_slideshow_gesture(self.cached_landmarks)
-                    )
-                    if not is_thumbs_up:
-                        self.vision_engine.thumb_latched = False
-
-                    if recognition_on and hand_valid and now_time >= self.global_cooldown_until and not self.air_canvas.is_drawing_active and (velocity_swipe is not None or static_dir_gesture is not None):
+                    if not recognition_on:
+                        self.thumb_hold_start = 0.0
+                        self.peace_hold_start = 0.0
+                        self.undo_hold_start = 0.0
+                        self.star_hold_start = 0.0
+                        self.zoom_lock_hold_start = 0.0
                         self.draw_arm_start = 0.0
-                        self.zoom_controller.reset()
                         self.air_canvas.lift_pen()
-                        if is_live_tab:
-                            cv2.arrowedLine(display_frame, pt_wrist, pt_index, (0, 0, 255), 4, cv2.LINE_AA, 0, 0.15)
+                        self.zoom_controller.reset_active_session()
+                        self.vision_engine.reset_tracking()
+                        norm_vel_x = 0.0
+                    else:
+                        if self.air_canvas.is_drawing_active or now_time < self.zoom_release_grace_until:
+                            self.vision_engine.reset_tracking()
+                            norm_vel_x, velocity_swipe, vel_conf = 0.0, None, 0.0
+                            static_dir_gesture, dir_banner, dir_conf = None, "DIRECTION: READY", 0.0
+                        elif self.zoom_controller.state not in (TabletPinchZoomController.STATE_LOCKED, TabletPinchZoomController.STATE_IDLE):
+                            norm_vel_x, velocity_swipe, vel_conf = 0.0, None, 0.0
+                            static_dir_gesture, dir_banner, dir_conf = None, "ZOOM ACTIVE", 0.0
+                        else:
+                            norm_vel_x, velocity_swipe, vel_conf = self.vision_engine.compute_velocity_and_swipe(
+                                self.cached_landmarks, now_time, mp_hand_score=self.cached_hand_score
+                            )
+                            static_dir_gesture, dir_banner, dir_conf = self.vision_engine.detect_static_direction_pose(
+                                self.cached_landmarks, mp_hand_score=self.cached_hand_score
+                            )
 
-                        detected_gesture = velocity_swipe if velocity_swipe is not None else static_dir_gesture
-                        is_deliberate_point = (static_dir_gesture is not None)
-                        raw_conf_pct = (vel_conf if velocity_swipe is not None else dir_conf) * 100.0
-                        dyn_conf_pct = self.live_conf_ema.filter(raw_conf_pct)
-                        self.confidence_val_lbl.configure(text=f"{dyn_conf_pct:.1f}%", fg=self.GREEN_TEXT)
-
-                        recoil_blocked = self.vision_engine.is_recoil_blocked(
-                            detected_gesture, is_deliberate_point, now_time
+                        raw_pinch_ratio = TabletPinchZoomController.get_pinch_ratio(self.cached_landmarks)
+                        candidate_pinch = (
+                            zoom_enabled and
+                            self.zoom_controller.is_pinch_zoom_posture(
+                                self.cached_landmarks, raw_pinch_ratio, norm_velocity_x=norm_vel_x
+                            )
                         )
 
-                        if self.vision_engine.swipe_latched:
-                            self.direction_banner_text = f"{detected_gesture.upper()} DONE (RETURN HAND TO CENTER)"
-                        elif not recoil_blocked and (now_time - self.vision_engine.last_trigger_time) >= swipe_cooldown:
-                            action_res = self.os_dispatcher.execute_shortcut(
-                                detected_gesture,
-                                self.config.get("gesture_mappings", {}),
-                                gesture_states
-                            )
-                            if action_res != "Disabled":
-                                if detected_gesture == "Right Swipe":
-                                    self.slide_tracker.advance_slide(1)
-                                elif detected_gesture == "Left Swipe":
-                                    self.slide_tracker.advance_slide(-1)
-                                self._update_telemetry_card(detected_gesture, dyn_conf_pct)
-                                self.vision_engine.last_trigger_time = now_time
-                                self.vision_engine.last_swipe_dir = detected_gesture
-                                self.vision_engine.last_swipe_time = now_time
-                                self.vision_engine.swipe_latched = True
-                                self.global_cooldown_until = now_time + 0.45
-                                self.vision_engine.reset_tracking()
-
-                    elif recognition_on and hand_valid:
-                        zoom_state = self.zoom_controller.state
-                        zoom_ticks = 0
-                        smoothed_ratio = 0.0
-                        zoom_label = ""
-                        zoom_conf_pct = 0.0
-
-                        if not is_closed_fist and not is_thumbs_up and not is_peace and self.config.get("enable_zoom_optional", True) and gesture_states.get("Pinch In / Out", True):
-                            zoom_state, zoom_ticks, smoothed_ratio, zoom_label, zoom_conf_pct = self.zoom_controller.update(
-                                self.cached_landmarks, norm_vel_x,
-                                mp_hand_score=self.cached_hand_score,
-                                step_sensitivity=zoom_sens
-                            )
-
-                        if zoom_state != TabletPinchZoomController.STATE_IDLE:
+                        if candidate_pinch:
+                            self.vision_engine.reset_tracking()
                             self.draw_arm_start = 0.0
                             self.air_canvas.lift_pen()
-                            if is_live_tab:
-                                self._draw_pinch_hud(display_frame, pt_thumb, pt_index, zoom_state, smoothed_ratio)
-                            self.direction_banner_text = zoom_label
-                            dyn_zoom_conf = self.live_conf_ema.filter(zoom_conf_pct)
-                            self.confidence_val_lbl.configure(text=f"{dyn_zoom_conf:.1f}%", fg=self.GREEN_TEXT)
 
-                            if zoom_state == TabletPinchZoomController.STATE_ARMED and zoom_ticks == 0:
-                                self.recognized_badge.configure(text=" PINCH LOCKED ", fg=self.BLUE_PRIMARY, bg=self.BLUE_LIGHT_BG)
+                        if static_dir_gesture is None and velocity_swipe is None and abs(norm_vel_x) < 0.70:
+                            self.vision_engine.swipe_latched = False
 
-                            if zoom_ticks > 0:
-                                self.os_dispatcher.execute_zoom(zoom_ticks)
-                                self._update_telemetry_card(
-                                    "Pinch Out (Zoom In)", dyn_zoom_conf,
-                                    custom_action="Zoom In (+)", custom_key="⊕ Ctrl + Plus (+)"
-                                )
-                            elif zoom_ticks < 0:
-                                self.os_dispatcher.execute_zoom(zoom_ticks)
-                                self._update_telemetry_card(
-                                    "Pinch In (Zoom Out)", dyn_zoom_conf,
-                                    custom_action="Zoom Out (-)", custom_key="⊕ Ctrl + Minus (-)"
-                                )
-                            self.vision_engine.prediction_buffer.clear()
+                        if not in_presenter_roi:
+                            self.direction_banner_text = "STATUS: OUTSIDE ROI (BACKGROUND IGNORED)"
+                        elif not in_safe_margin:
+                            self.direction_banner_text = "STATUS: EDGE BORDER (SAFE GUARD)"
+                        elif now_time < self.global_cooldown_until:
+                            rem_cd = max(0.0, self.global_cooldown_until - now_time)
+                            self.direction_banner_text = f"ACTION LOCKED — WAIT ({rem_cd:.1f}s)"
                         else:
-                            is_air_draw_pose = (
-                                self.config.get("enable_air_draw", True) and
-                                gesture_states.get("Index Finger Point", True) and
-                                not is_peace and not is_thumbs_up and not is_closed_fist and
-                                (self.air_canvas.is_drawing_active or abs(norm_vel_x) < 0.45) and
-                                self.vision_engine.is_index_draw_pose(
-                                    self.cached_landmarks,
-                                    zoom_active=False,
-                                    already_drawing=self.air_canvas.is_drawing_active
-                                )
+                            self.direction_banner_text = dir_banner
+
+                        if (now_time - self.last_recognized_ui_time) > 0.60 and self.zoom_controller.state in (TabletPinchZoomController.STATE_LOCKED, TabletPinchZoomController.STATE_IDLE):
+                            self.recognized_badge.configure(text=" STANDBY ", fg=self.SLATE_500, bg=self.PILL_BG)
+
+                        is_four_finger = (
+                            abs(norm_vel_x) < 0.75 and
+                            self.vision_engine.is_four_finger_zoom_lock_gesture(self.cached_landmarks)
+                        )
+                        if not is_four_finger:
+                            self.vision_engine.zoom_lock_latched = False
+                            self.zoom_lock_hold_start = 0.0
+
+                        is_peace = (
+                            self.config.get("enable_voice_notes", True) and
+                            abs(norm_vel_x) < 1.20 and
+                            self.vision_engine.is_peace_voice_gesture(self.cached_landmarks)
+                        )
+                        if not is_peace:
+                            self.vision_engine.peace_latched = False
+
+                        palm_scale_now = self.vision_engine.get_palm_scale(self.cached_landmarks)
+                        max_thumb_vel = 1.45 if palm_scale_now < 0.115 else 1.05
+                        is_thumbs_up = (
+                            self.config.get("enable_slideshow_launch", True) and
+                            abs(norm_vel_x) < max_thumb_vel and
+                            self.vision_engine.is_thumbs_up_slideshow_gesture(self.cached_landmarks)
+                        )
+                        if not is_thumbs_up:
+                            self.vision_engine.thumb_latched = False
+                            self.thumb_hold_start = 0.0
+                        else:
+                            velocity_swipe = None
+                            static_dir_gesture = None
+                            self.vision_engine.reset_tracking()
+
+                        is_static_undo = (
+                            self.config.get("enable_air_draw", True) and
+                            abs(norm_vel_x) < 0.85 and
+                            self.vision_engine.is_static_undo_three_finger_gesture(self.cached_landmarks)
+                        )
+                        if not is_static_undo:
+                            self.vision_engine.undo_latched = False
+                            self.undo_hold_start = 0.0
+                        else:
+                            self.draw_arm_start = 0.0
+                            self.air_canvas.lift_pen()
+
+                        is_static_star = (
+                            self.config.get("enable_voice_notes", True) and
+                            abs(norm_vel_x) < 0.75 and
+                            self.vision_engine.is_static_star_pinky_gesture(self.cached_landmarks)
+                        )
+                        if not is_static_star:
+                            self.vision_engine.star_latched = False
+                            self.star_hold_start = 0.0
+
+                        if (
+                            hand_valid and
+                            now_time >= self.global_cooldown_until and
+                            now_time >= self.zoom_release_grace_until and
+                            not self.air_canvas.is_drawing_active and
+                            not candidate_pinch and
+                            self.zoom_controller.state in (TabletPinchZoomController.STATE_LOCKED, TabletPinchZoomController.STATE_IDLE) and
+                            (velocity_swipe is not None or static_dir_gesture is not None)
+                        ):
+                            self.draw_arm_start = 0.0
+                            self.zoom_controller.reset_active_session()
+                            self.air_canvas.lift_pen()
+                            if is_live_tab:
+                                cv2.arrowedLine(display_frame, pt_wrist, pt_index, (0, 0, 255), 4, cv2.LINE_AA, 0, 0.15)
+
+                            detected_gesture = velocity_swipe if velocity_swipe is not None else static_dir_gesture
+                            is_deliberate_point = (static_dir_gesture is not None)
+                            raw_conf_pct = (vel_conf if velocity_swipe is not None else dir_conf) * 100.0
+                            dyn_conf_pct = self.live_conf_ema.filter(raw_conf_pct)
+                            self.confidence_val_lbl.configure(text=f"{dyn_conf_pct:.1f}%", fg=self.GREEN_TEXT)
+
+                            recoil_blocked = self.vision_engine.is_recoil_blocked(
+                                detected_gesture, is_deliberate_point, now_time
                             )
 
-                            if is_air_draw_pose and now_time >= self.global_cooldown_until:
-                                if self.air_canvas.is_drawing_active:
+                            if self.vision_engine.swipe_latched:
+                                self.direction_banner_text = f"{detected_gesture.upper()} DONE (RETURN HAND TO CENTER)"
+                            elif not recoil_blocked and (now_time - self.vision_engine.last_trigger_time) >= swipe_cooldown:
+                                action_res = self.os_dispatcher.execute_shortcut(
+                                    detected_gesture,
+                                    self.config.get("gesture_mappings", {}),
+                                    gesture_states
+                                )
+                                if action_res != "Disabled":
+                                    if detected_gesture == "Right Swipe":
+                                        self._anchor_ink_to_slide(self.slide_tracker.current_slide, clear_after=True)
+                                        self.slide_tracker.advance_slide(1)
+                                    elif detected_gesture == "Left Swipe":
+                                        self._anchor_ink_to_slide(self.slide_tracker.current_slide, clear_after=True)
+                                        self.slide_tracker.advance_slide(-1)
+                                    self._update_telemetry_card(detected_gesture, dyn_conf_pct)
+                                    self.vision_engine.last_trigger_time = now_time
+                                    self.vision_engine.last_swipe_dir = detected_gesture
+                                    self.vision_engine.last_swipe_time = now_time
+                                    self.vision_engine.swipe_latched = True
+                                    self.global_cooldown_until = now_time + 0.85
                                     self.vision_engine.reset_tracking()
-                                    sm_x = self.draw_x_ema.filter(index_tip.x)
-                                    sm_y = self.draw_y_ema.filter(index_tip.y)
-                                    sx, sy = self.air_canvas.compute_screen_pixel(
-                                        sm_x, sm_y,
-                                        video_widget=self.video_label,
-                                        wave_is_active=wave_is_active,
-                                        roi_enabled=roi_enabled,
-                                        roi_bounds=roi_bounds
-                                    )
-                                    self.air_canvas.add_screen_point(sx, sy, pen_down=True)
-                                    self.direction_banner_text = "AIR-DRAWING LOCKED (OPEN PALM TO CLEAR)"
-                                    self._update_telemetry_card("Index Finger Point", 98.5)
+
+                        elif hand_valid:
+                            if is_four_finger and not self.vision_engine.zoom_lock_latched and (now_time - self.last_zoom_lock_toggle_time) > 1.5:
+                                if self.zoom_lock_hold_start == 0.0:
+                                    self.zoom_lock_hold_start = now_time
                                 else:
-                                    if self.draw_arm_start == 0.0:
-                                        self.draw_arm_start = now_time
-                                    held_d = now_time - self.draw_arm_start
-                                    if held_d < self.DRAW_ARM_DURATION:
-                                        self.direction_banner_text = f"HOLD UPRIGHT TO ARM PEN ({self.DRAW_ARM_DURATION - held_d:.1f}s)"
-                                    else:
-                                        self.draw_x_ema.reset()
-                                        self.draw_y_ema.reset()
+                                    held_z = now_time - self.zoom_lock_hold_start
+                                    rem_z = max(0.0, self.ZOOM_LOCK_HOLD_DURATION - held_z)
+                                    next_z_word = "LOCK" if self.zoom_controller.unlocked else "UNLOCK"
+                                    self.direction_banner_text = f"HOLD 4 FINGERS TO {next_z_word} ZOOM ({rem_z:.1f}s)"
+                                    if held_z >= self.ZOOM_LOCK_HOLD_DURATION:
+                                        self.last_zoom_lock_toggle_time = now_time
+                                        self.zoom_lock_hold_start = 0.0
+                                        self.vision_engine.zoom_lock_latched = True
+                                        self.global_cooldown_until = now_time + 0.90
+                                        self._toggle_zoom_unlocked()
+                            elif is_four_finger and self.vision_engine.zoom_lock_latched:
+                                z_state_txt = "ZOOM UNLOCKED" if self.zoom_controller.unlocked else "ZOOM LOCKED"
+                                self.direction_banner_text = f"{z_state_txt} (RELEASE 4 FINGERS)"
+
+                            zoom_state = self.zoom_controller.state
+                            zoom_ticks = 0
+                            smoothed_ratio = 0.0
+                            zoom_label = ""
+                            zoom_conf_pct = 0.0
+
+                            if (
+                                not is_thumbs_up and not is_peace and not is_static_undo and not is_static_star and not is_four_finger and
+                                zoom_enabled
+                            ):
+                                zoom_state, zoom_ticks, smoothed_ratio, zoom_label, zoom_conf_pct = self.zoom_controller.update(
+                                    self.cached_landmarks, norm_vel_x,
+                                    mp_hand_score=self.cached_hand_score,
+                                    step_sensitivity=zoom_sens,
+                                    draw_active=False
+                                )
+
+                            if zoom_state not in (TabletPinchZoomController.STATE_LOCKED, TabletPinchZoomController.STATE_IDLE):
+                                self._was_zoom_active = True
+                                self.draw_arm_start = 0.0
+                                self.air_canvas.lift_pen()
+                                if is_live_tab:
+                                    self._draw_pinch_hud(display_frame, pt_thumb, pt_index, zoom_state, smoothed_ratio)
+                                self.direction_banner_text = zoom_label
+                                dyn_zoom_conf = self.live_conf_ema.filter(zoom_conf_pct)
+                                self.confidence_val_lbl.configure(text=f"{dyn_zoom_conf:.1f}%", fg=self.GREEN_TEXT)
+
+                                if zoom_state == TabletPinchZoomController.STATE_ARMED and zoom_ticks == 0:
+                                    self.recognized_badge.configure(text=" PINCH READY ", fg=self.BLUE_PRIMARY, bg=self.BLUE_LIGHT_BG)
+
+                                if zoom_ticks > 0:
+                                    self.os_dispatcher.execute_zoom(zoom_ticks)
+                                    self._update_telemetry_card(
+                                        "Pinch Out (Zoom In)", dyn_zoom_conf,
+                                        custom_action="Zoom In (+)", custom_key="⊕ Ctrl + Plus (+)"
+                                    )
+                                elif zoom_ticks < 0:
+                                    self.os_dispatcher.execute_zoom(zoom_ticks)
+                                    self._update_telemetry_card(
+                                        "Pinch In (Zoom Out)", dyn_zoom_conf,
+                                        custom_action="Zoom Out (-)", custom_key="⊕ Ctrl + Minus (-)"
+                                    )
+                                self.vision_engine.reset_tracking()
+                            else:
+                                if self._was_zoom_active:
+                                    self.zoom_release_grace_until = now_time + 0.45
+                                    self._was_zoom_active = False
+                                    self.vision_engine.reset_tracking()
+
+                                can_draw_now = (
+                                    self.config.get("enable_air_draw", True) and
+                                    gesture_states.get("Index Finger Point", True) and
+                                    now_time >= self.global_cooldown_until and
+                                    now_time >= self.undo_draw_cooldown_until and
+                                    not candidate_pinch and
+                                    not is_peace and not is_thumbs_up and not is_static_undo and not is_static_star and not is_four_finger and
+                                    (self.air_canvas.is_drawing_active or abs(norm_vel_x) < 0.75) and
+                                    self.vision_engine.is_index_draw_pose(
+                                        self.cached_landmarks,
+                                        zoom_active=False,
+                                        already_drawing=self.air_canvas.is_drawing_active
+                                    )
+                                )
+
+                                if can_draw_now:
+                                    if self.air_canvas.is_drawing_active:
+                                        self.vision_engine.reset_tracking()
                                         sm_x = self.draw_x_ema.filter(index_tip.x)
                                         sm_y = self.draw_y_ema.filter(index_tip.y)
                                         sx, sy = self.air_canvas.compute_screen_pixel(
@@ -3859,79 +5692,115 @@ class WaveDesktopApp:
                                             roi_bounds=roi_bounds
                                         )
                                         self.air_canvas.add_screen_point(sx, sy, pen_down=True)
-                            else:
-                                self.draw_arm_start = 0.0
-                                self.air_canvas.step_grace_or_lift()
-                                if self.air_canvas.is_drawing_active:
-                                    sm_x = self.draw_x_ema.filter(index_tip.x)
-                                    sm_y = self.draw_y_ema.filter(index_tip.y)
-                                    sx, sy = self.air_canvas.compute_screen_pixel(
-                                        sm_x, sm_y,
-                                        video_widget=self.video_label,
-                                        wave_is_active=wave_is_active,
-                                        roi_enabled=roi_enabled,
-                                        roi_bounds=roi_bounds
-                                    )
-                                    self.air_canvas.add_screen_point(sx, sy, pen_down=True)
-
-                            if now_time >= self.global_cooldown_until and not self.air_canvas.is_drawing_active:
-                                if is_closed_fist and not self.vision_engine.fist_latched and (now_time - self.last_fist_trigger_time) > 1.5:
-                                    if self.fist_hold_start == 0.0:
-                                        self.fist_hold_start = now_time
+                                        self.direction_banner_text = "AIR-DRAWING (FOLD/HIDE POINTER FINGER TO STOP)"
+                                        self._update_telemetry_card("Index Finger Point", 98.5)
                                     else:
-                                        held_f = now_time - self.fist_hold_start
-                                        rem_f = max(0.0, self.FIST_HOLD_DURATION - held_f)
-                                        self.direction_banner_text = f"HOLD FIST FOR BLACKOUT SCREEN ({rem_f:.1f}s)"
-                                        if held_f >= self.FIST_HOLD_DURATION:
-                                            self.last_fist_trigger_time = now_time
-                                            self.fist_hold_start = 0.0
-                                            self.vision_engine.fist_latched = True
-                                            self.global_cooldown_until = now_time + 1.0
-                                            self.os_dispatcher.execute_blackout_screen()
-                                            self._update_telemetry_card(
-                                                "Open Palm", 98.5,
-                                                custom_action="Blackout / Unblack Screen",
-                                                custom_key="✊ Key B"
+                                        if self.draw_arm_start == 0.0:
+                                            self.draw_arm_start = now_time
+                                        held_d = now_time - self.draw_arm_start
+                                        if held_d < self.DRAW_ARM_DURATION:
+                                            self.direction_banner_text = f"HOLD INDEX TO ARM PEN ({self.DRAW_ARM_DURATION - held_d:.1f}s)"
+                                        else:
+                                            self.draw_x_ema.reset()
+                                            self.draw_y_ema.reset()
+                                            sm_x = self.draw_x_ema.filter(index_tip.x)
+                                            sm_y = self.draw_y_ema.filter(index_tip.y)
+                                            sx, sy = self.air_canvas.compute_screen_pixel(
+                                                sm_x, sm_y,
+                                                video_widget=self.video_label,
+                                                wave_is_active=wave_is_active,
+                                                roi_enabled=roi_enabled,
+                                                roi_bounds=roi_bounds
                                             )
-                                            self.live_gesture_title.configure(text="Closed Fist (Blackout)")
-                                elif is_closed_fist and self.vision_engine.fist_latched:
-                                    self.direction_banner_text = "SCREEN BLACKOUT TOGGLED (RELEASE FIST)"
-
-                                if is_peace and not self.vision_engine.peace_latched and (now_time - self.last_peace_trigger_time) > 2.0:
-                                    self.last_peace_trigger_time = now_time
-                                    self.vision_engine.peace_latched = True
-                                    self.global_cooldown_until = now_time + 1.0
-                                    self._toggle_voice_note_action()
-                                elif is_peace and self.vision_engine.peace_latched:
-                                    state_msg = "HANDS-FREE VOICE ON" if self.voice_notes.is_listening else "VOICE SAVED"
-                                    self.direction_banner_text = f"{state_msg} (RELEASE PEACE SIGN)"
+                                            self.air_canvas.add_screen_point(sx, sy, pen_down=True)
                                 else:
-                                    self.peace_hold_start = 0.0
+                                    self.draw_arm_start = 0.0
+                                    self.air_canvas.lift_pen()
 
-                                if is_thumbs_up and not self.vision_engine.thumb_latched and (now_time - self.last_thumb_trigger_time) > 2.0:
-                                    if self.thumb_hold_start == 0.0:
-                                        self.thumb_hold_start = now_time
+                                if is_static_undo and not self.vision_engine.undo_latched and (now_time - self.last_undo_trigger_time) > 1.0:
+                                    if self.undo_hold_start == 0.0:
+                                        self.undo_hold_start = now_time
                                     else:
-                                        held_t = now_time - self.thumb_hold_start
-                                        rem_t = max(0.0, self.THUMB_HOLD_DURATION - held_t)
-                                        mode_lbl = "EXIT SLIDESHOW" if self.os_dispatcher.slideshow_active else "ENTER SLIDESHOW"
-                                        self.direction_banner_text = f"HOLD THUMBS UP TO {mode_lbl} ({rem_t:.1f}s)"
-                                        if held_t >= self.THUMB_HOLD_DURATION:
-                                            self.last_thumb_trigger_time = now_time
-                                            self.thumb_hold_start = 0.0
-                                            self.vision_engine.thumb_latched = True
-                                            self.global_cooldown_until = now_time + 1.2
-                                            res_str = self.os_dispatcher.execute_toggle_slideshow()
+                                        held_u = now_time - self.undo_hold_start
+                                        rem_u = max(0.0, self.UNDO_HOLD_DURATION - held_u)
+                                        self.direction_banner_text = f"HOLD 3 FINGERS TO UNDO STROKE ({rem_u:.1f}s)"
+                                        if held_u >= self.UNDO_HOLD_DURATION:
+                                            self.last_undo_trigger_time = now_time
+                                            self.undo_hold_start = 0.0
+                                            self.draw_arm_start = 0.0
+                                            self.air_canvas.lift_pen()
+                                            self.vision_engine.undo_latched = True
+                                            self.global_cooldown_until = now_time + 0.90
+                                            self.undo_draw_cooldown_until = now_time + 1.15
+                                            self.air_canvas.undo_last_stroke()
                                             self._update_telemetry_card(
-                                                "Right Swipe", 98.8,
-                                                custom_action=res_str,
-                                                custom_key="👍 Esc" if not self.os_dispatcher.slideshow_active else "👍 Fullscreen"
+                                                "Index Finger Point", 99.0,
+                                                custom_action="Undid Last Stroke (3-Finger Hold)",
+                                                custom_key="↩ Undo"
                                             )
-                                            self.live_gesture_title.configure(text=f"Thumbs Up ({'Slideshow' if self.os_dispatcher.slideshow_active else 'Exit'})")
-                                elif is_thumbs_up and self.vision_engine.thumb_latched:
-                                    self.direction_banner_text = "SLIDESHOW TOGGLED (RELEASE THUMBS UP)"
-                                else:
-                                    self.thumb_hold_start = 0.0
+                                elif is_static_undo and self.vision_engine.undo_latched:
+                                    self.direction_banner_text = "UNDO DONE (RELEASE 3 FINGERS)"
+
+                                if is_static_star and not self.vision_engine.star_latched and (now_time - self.last_star_trigger_time) > 1.2:
+                                    if self.star_hold_start == 0.0:
+                                        self.star_hold_start = now_time
+                                    else:
+                                        held_s = now_time - self.star_hold_start
+                                        rem_s = max(0.0, self.STAR_HOLD_DURATION - held_s)
+                                        self.direction_banner_text = f"HOLD PINKY TO STAR SLIDE #{s_num} ({rem_s:.1f}s)"
+                                        if held_s >= self.STAR_HOLD_DURATION:
+                                            self.last_star_trigger_time = now_time
+                                            self.star_hold_start = 0.0
+                                            self.vision_engine.star_latched = True
+                                            self.global_cooldown_until = now_time + 0.8
+                                            self.voice_notes.toggle_star_current_slide(
+                                                slide_override=s_num, force_true=True, show_window=False
+                                            )
+                                            self._update_telemetry_card(
+                                                "Open Palm", 99.0,
+                                                custom_action=f"Starred Slide #{s_num} (Important)",
+                                                custom_key="⭐ Starred"
+                                            )
+                                elif is_static_star and self.vision_engine.star_latched:
+                                    self.direction_banner_text = f"SLIDE #{s_num} STARRED (RELEASE PINKY)"
+
+                                if now_time >= self.global_cooldown_until and not self.air_canvas.is_drawing_active:
+                                    if is_peace and not self.vision_engine.peace_latched and (now_time - self.last_peace_trigger_time) > 2.0:
+                                        self.last_peace_trigger_time = now_time
+                                        self.vision_engine.peace_latched = True
+                                        self.global_cooldown_until = now_time + 1.0
+                                        self._toggle_voice_note_action(show_window=False)
+                                    elif is_peace and self.vision_engine.peace_latched:
+                                        state_msg = "BACKGROUND MIC ON" if self.voice_notes.is_listening else "MIC STOPPED"
+                                        self.direction_banner_text = f"{state_msg} (RELEASE PEACE SIGN)"
+                                    else:
+                                        self.peace_hold_start = 0.0
+
+                                    thumb_hold_req = 0.65 if palm_scale_now < 0.115 else self.THUMB_HOLD_DURATION
+                                    if is_thumbs_up and not self.vision_engine.thumb_latched and (now_time - self.last_thumb_trigger_time) > 2.0:
+                                        if self.thumb_hold_start == 0.0:
+                                            self.thumb_hold_start = now_time
+                                        else:
+                                            held_t = now_time - self.thumb_hold_start
+                                            rem_t = max(0.0, thumb_hold_req - held_t)
+                                            mode_lbl = "EXIT SLIDESHOW" if self.os_dispatcher.slideshow_active else "ENTER SLIDESHOW"
+                                            self.direction_banner_text = f"HOLD THUMBS UP TO {mode_lbl} ({rem_t:.1f}s)"
+                                            if held_t >= thumb_hold_req:
+                                                self.last_thumb_trigger_time = now_time
+                                                self.thumb_hold_start = 0.0
+                                                self.vision_engine.thumb_latched = True
+                                                self.global_cooldown_until = now_time + 1.2
+                                                res_str = self.os_dispatcher.execute_toggle_slideshow()
+                                                self._update_telemetry_card(
+                                                    "Right Swipe", 98.8,
+                                                    custom_action=res_str,
+                                                    custom_key="👍 Esc" if not self.os_dispatcher.slideshow_active else "👍 Fullscreen"
+                                                )
+                                                self.live_gesture_title.configure(text=f"Thumbs Up ({'Slideshow' if self.os_dispatcher.slideshow_active else 'Exit'})")
+                                    elif is_thumbs_up and self.vision_engine.thumb_latched:
+                                        self.direction_banner_text = "SLIDESHOW TOGGLED (RELEASE THUMBS UP)"
+                                    else:
+                                        self.thumb_hold_start = 0.0
 
                     open_palm_enabled = gesture_states.get("Open Palm", True)
                     is_open_palm = (
@@ -3940,12 +5809,14 @@ class WaveDesktopApp:
                         abs(norm_vel_x) < 0.90 and
                         self.vision_engine.is_strict_open_palm(
                             self.cached_landmarks,
-                            zoom_active=(self.zoom_controller.state != TabletPinchZoomController.STATE_IDLE)
+                            zoom_active=(self.zoom_controller.state not in (TabletPinchZoomController.STATE_LOCKED, TabletPinchZoomController.STATE_IDLE))
                         )
                     )
-                    if is_open_palm:
+                    if is_open_palm and recognition_on:
                         self.draw_arm_start = 0.0
-                        self.air_canvas.clear_all()
+                        if not self._palm_ink_anchored_this_hold:
+                            self._palm_ink_anchored_this_hold = True
+                            self._anchor_ink_to_slide(self.slide_tracker.current_slide, clear_after=True)
 
                     if is_open_palm and (now_time - self.last_palm_toggle_time) > 2.0:
                         if self.palm_hold_start == 0.0:
@@ -3958,7 +5829,7 @@ class WaveDesktopApp:
                                 self.direction_banner_text = f"HOLD OPEN PALM TO {action_word} ({rem:.1f}s)"
                             if held_sec >= self.PALM_HOLD_DURATION:
                                 self.toggle_engine()
-                                recognition_on = self.config.get("recognition_enabled", True)
+                                recognition_on = bool(self.config.get("recognition_enabled", True))
                                 state_str = "Engine Resumed (ON)" if recognition_on else "Engine Paused (OFF)"
                                 self._update_telemetry_card(
                                     "Open Palm", 98.5,
@@ -3967,16 +5838,19 @@ class WaveDesktopApp:
                                 )
                                 self.last_palm_toggle_time = now_time
                                 self.palm_hold_start = 0.0
+                                self._palm_ink_anchored_this_hold = False
                                 self.global_cooldown_until = now_time + 1.0
                     else:
                         self.palm_hold_start = 0.0
+                        self._palm_ink_anchored_this_hold = False
 
                 self._log_60s_telemetry_sample(measured_cam_fps, mean_lat)
 
                 roi_status_str = "ON" if roi_enabled else "OFF"
+                zoom_footer_str = self.zoom_controller.state if self.zoom_controller.unlocked else "LOCKED"
                 self.cam_txt.configure(text=f"CAM ACTIVE ({measured_cam_fps:.1f} FPS)")
                 self.fps_footer_lbl.configure(
-                    text=f"CAMERA FPS: {measured_cam_fps:.1f} FPS   |   LATENCY: {mean_lat:.1f} ms   |   ROI: {roi_status_str}   |   ZOOM: {self.zoom_controller.state}"
+                    text=f"CAMERA FPS: {measured_cam_fps:.1f} FPS   |   LATENCY: {mean_lat:.1f} ms   |   ROI: {roi_status_str}   |   ZOOM: {zoom_footer_str}"
                 )
                 self.live_lat_badge.configure(text=f"Pipeline Latency: {mean_lat:.1f} ms")
 
@@ -4008,6 +5882,7 @@ class WaveDesktopApp:
 
     def on_close(self):
         try:
+            self.spotlight_overlay.set_enabled(False)
             self.voice_notes.stop_continuous_listening()
             self.async_tracker.close()
             self.cam_stream.release()
