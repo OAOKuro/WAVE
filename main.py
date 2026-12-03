@@ -823,7 +823,8 @@ class PredictiveContextSpeechEngine:
         (r"\b(?:zoom|assume)\s+(?:in|out|to)?\s*two\s*hundred\b", "zoom 200"),
         (r"\b(?:zoom|assume)\s+(?:in|out|to)?\s*three\s*hundred\b", "zoom 300"),
         (r"\b(?:zoom|assume)\s+(?:in|out|to)?\s*four\s*hundred\b", "zoom 400"),
-        (r"\b(?:stars?\s*light|starla|star\s+the)\s+slide\b", "star slide"),
+        (r"\b(?:stars?\s*light|starla|star\s+the|start\s+the|starts?\s+slide|start\s+this\s+slide|start\s+here)\b", "star slide"),
+        (r"\b(?:unstart|on\s+star|and\s+star)\b", "unstar"),
         (r"\bbuddhist\s+(?:slide|slice|slight)\b", "go to slide"),
     ]
 
@@ -843,12 +844,22 @@ class PredictiveContextSpeechEngine:
         return re.sub(r"\s+", " ", text).strip()
 
     @classmethod
+    def _clean_command_utterance(cls, text: str) -> str:
+        """Normalizes and strips optional polite prefixes/suffixes so standalone commands match
+        while regular sentences containing command words stay as spoken transcripts."""
+        low = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(text).lower()).strip()
+        low = re.sub(r"\s+", " ", low)
+        low = re.sub(r"^(?:please|can you|could you|hey wave|wave|okay|ok)\s+", "", low).strip()
+        low = re.sub(r"\s+(?:please|now)$", "", low).strip()
+        return low
+
+    @classmethod
     def extract_sync_current_slide_command(cls, text: str) -> int | None:
         """Syncs WAVE's current_slide WITHOUT sending keystrokes.
         Say 'I am on slide 4' or 'sync slide 4' to fix the tracker if you manually clicked."""
-        low = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(text).lower()).strip()
+        low = cls._clean_command_utterance(text)
 
-        m = re.search(r"(?:this is|we are on|i am on|im on|currently on|now on|set|sync)\s+(?:slide|slice|slight)\s+(\w+)", low)
+        m = re.fullmatch(r"(?:this is|we are on|i am on|im on|currently on|now on|set|sync)\s+(?:slide|slice|slight)\s+(\w+)", low)
         if m:
             tok = m.group(1)
             if tok.isdigit():
@@ -856,70 +867,72 @@ class PredictiveContextSpeechEngine:
             if tok in cls.WORD_NUMBERS:
                 return cls.WORD_NUMBERS[tok]
 
-        if len(low.split()) <= 3:
-            m2 = re.search(r"(?:slide|slice|slight)\s+(\w+)", low)
-            if m2:
-                tok = m2.group(1)
-                if tok.isdigit():
-                    return int(tok)
-                if tok in cls.WORD_NUMBERS:
-                    return cls.WORD_NUMBERS[tok]
+        m2 = re.fullmatch(r"(?:slide|slice|slight)\s+(\w+)", low)
+        if m2:
+            tok = m2.group(1)
+            if tok.isdigit():
+                return int(tok)
+            if tok in cls.WORD_NUMBERS:
+                return cls.WORD_NUMBERS[tok]
         return None
 
     @classmethod
     def is_exact_focus_word(cls, text: str) -> bool:
-        low = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(text).lower()).strip()
-        return "focus" in low and len(low.split()) <= 4
+        low = cls._clean_command_utterance(text)
+        return low in {"focus", "toggle focus", "spotlight", "focus spotlight", "focus mode"}
 
     @classmethod
     def extract_show_questions_command(cls, text: str) -> bool:
-        low = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(text).lower()).strip()
-        return any(p in low for p in [
-            "show question", "show saved", "open question",
-            "view question", "open log", "show log", "see question"
-        ])
+        low = cls._clean_command_utterance(text)
+        return low in {
+            "show question", "show questions", "show saved", "show saved questions",
+            "open question", "open questions", "view question", "view questions",
+            "open log", "show log", "open session log", "show session log",
+            "see question", "see questions"
+        }
 
     @classmethod
     def extract_close_log_command(cls, text: str) -> bool:
-        low = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(text).lower()).strip()
-        return any(p in low for p in [
-            "close question", "close saved", "close log",
-            "hide log", "close session", "hide question"
-        ])
+        low = cls._clean_command_utterance(text)
+        return low in {
+            "close question", "close questions", "close saved", "close saved questions",
+            "close log", "hide log", "close session", "close session log",
+            "hide question", "hide questions"
+        }
 
     @classmethod
     def extract_zoom_percent_command(cls, text: str) -> int | None:
-        low = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(text).lower()).strip()
-        m = re.search(r"(?:zoom|assume)(?:\s+(?:in|out|to))?\s+(\d{2,3})\b", low)
+        low = cls._clean_command_utterance(text)
+        m = re.fullmatch(r"(?:zoom|assume)(?:\s+(?:in|out|to))?\s+(\d{2,3})(?:\s*percent)?", low)
         if m:
             return int(np.clip(int(m.group(1)), 50, 400))
         return None
 
     @classmethod
     def extract_zoom_mode_command(cls, text: str) -> str | None:
-        low = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(text).lower()).strip()
-        if any(p in low for p in ["unlock zoom", "zoom unlock", "enable zoom"]):
+        low = cls._clean_command_utterance(text)
+        if low in {"unlock zoom", "zoom unlock", "enable zoom"}:
             return "unlock"
-        if any(p in low for p in ["lock zoom", "zoom lock", "disable zoom"]):
+        if low in {"lock zoom", "zoom lock", "disable zoom"}:
             return "lock"
         return None
 
     @classmethod
     def extract_bookmark_command(cls, text: str) -> str | None:
-        low = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(text).lower()).strip()
-        if any(p in low for p in ["unpin", "remove bookmark", "clear bookmark", "remove pin", "delete bookmark"]):
+        low = cls._clean_command_utterance(text)
+        if low in {"unpin", "unpin slide", "remove bookmark", "clear bookmark", "remove pin", "delete bookmark"}:
             return "remove_pin"
-        if any(p in low for p in ["pin slide", "bookmark slide", "save slide spot", "add bookmark"]):
+        if low in {"pin", "pin slide", "bookmark", "bookmark slide", "save slide spot", "add bookmark"}:
             return "pin"
-        if any(p in low for p in ["return", "back to bookmark", "back to pin"]):
+        if low in {"return", "return slide", "return to bookmark", "back to bookmark", "back to pin"}:
             return "return"
         return None
 
     @classmethod
     def extract_slide_jump_command(cls, text):
-        low = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(text).lower()).strip()
+        low = cls._clean_command_utterance(text)
         low_dedup = re.sub(r"\b((?:jump|go|got|skip|move|switch|show)\s+(?:to\s+)?(?:slide|slice|slight)\s+\w+)\s+\1\b", r"\1", low)
-        m = re.search(r"(?:jump|go|got|skip|move|switch|show)\s+(?:to\s+)?(?:slide|slice|slight)\s+(\w+)", low_dedup)
+        m = re.fullmatch(r"(?:jump|go|got|skip|move|switch|show)\s+(?:to\s+)?(?:slide|slice|slight)\s+(\w+)", low_dedup)
         if m:
             tok = m.group(1)
             if tok.isdigit():
@@ -930,10 +943,10 @@ class PredictiveContextSpeechEngine:
 
     @classmethod
     def extract_star_slide_command(cls, text):
-        low = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(text).lower()).strip()
-        if any(p in low for p in ["unstar", "remove star", "unmark", "clear star"]):
+        low = cls._clean_command_utterance(text)
+        if low in {"unstar", "unstar slide", "unstar this", "unstar this slide", "remove star", "unmark", "clear star"}:
             return "UNSTAR"
-        if any(p in low for p in ["star slide", "star this", "star here", "mark slide", "mark this", "highlight slide"]):
+        if low in {"star", "start", "star slide", "star this", "star this slide", "star here", "mark slide", "mark this", "highlight slide"}:
             return "STAR"
         return None
 
@@ -943,11 +956,11 @@ class PredictiveContextSpeechEngine:
         if not raw:
             return None
 
-        m = re.search(r"(?:save|safe|park)\s+(?:a\s+|this\s+)?(?:question|q\s*and\s*a|qa|follow\s*up)\s*[:,\-]?\s*(.+)", raw, flags=re.IGNORECASE)
+        m = re.match(r"^(?:please\s+)?(?:save|safe|park)\s+(?:a\s+|this\s+)?(?:question|q\s*and\s*a|qa|follow\s*up)\s*[:,\-]?\s*(.+)$", raw, flags=re.IGNORECASE)
         if m and m.group(1).strip():
             return m.group(1).strip()
 
-        m2 = re.search(r"question\s+for\s+later\s*[:,\-]?\s*(.+)", raw, flags=re.IGNORECASE)
+        m2 = re.match(r"^(?:please\s+)?question\s+for\s+later\s*[:,\-]?\s*(.+)$", raw, flags=re.IGNORECASE)
         if m2 and m2.group(1).strip():
             return m2.group(1).strip()
 
@@ -2677,7 +2690,7 @@ class VoiceStickyNoteManager:
                 audio_np = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32) / 32768.0
                 rms_level = float(np.sqrt(np.mean(audio_np ** 2))) if audio_np.size > 0 else 0.0
                 if rms_level >= 0.0040:
-                    prompt_str = "Live presentation speech and commands: focus, zoom 200, bookmark slide, return slide, save question, show questions."
+                    prompt_str = "Live presentation speech and commands: focus, zoom 100, zoom 200, bookmark slide, return slide, star slide, unstar slide, save question, show questions, open log, close log."
                     segments, _ = self.whisper_model.transcribe(
                         audio_np,
                         beam_size=5,
@@ -2810,7 +2823,6 @@ class VoiceStickyNoteManager:
                 self.root.after(0, self.stop_continuous_listening)
             except Exception:
                 pass
-
 
 # ==============================================================================
 # 2. SHARED CONFIG & IPC STATE MANAGER SECTION
