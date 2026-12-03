@@ -12,7 +12,7 @@ class CalibrationPanel(tk.Frame):
     """
 
     def __init__(
-            self, parent, ipc_config, on_change_callback=None, on_save_callback=None, on_reset_roi=None, sample_provider=None):
+            self, parent, ipc_config, on_change_callback=None, on_save_callback=None, on_reset_roi=None, sample_provider=None, on_personalize_callback=None):
         super().__init__(parent)
         self.ipc_config = ipc_config
         self.config = ipc_config.state
@@ -20,6 +20,7 @@ class CalibrationPanel(tk.Frame):
         self.on_save_callback = on_save_callback
         self.on_reset_roi = on_reset_roi
         self.sample_provider = sample_provider
+        self.on_personalize_callback = on_personalize_callback
 
         self.theme = {}
         self.cards = []
@@ -71,6 +72,14 @@ class CalibrationPanel(tk.Frame):
         )
         self.reset_btn.pack(side="right", padx=(8, 0))
         self.reset_btn.bind("<Button-1>", lambda e: self._reset_defaults())
+
+        self.personalize_btn = tk.Label(
+            btn_box, text="Personalize", font=("Segoe UI", 9, "bold"),
+            padx=14, pady=7, cursor="hand2", bg="#5270F8", fg="#FFFFFF")
+        
+        self.personalize_btn.pack(side="right", padx=(8, 0))
+        self.personalize_btn.bind("<Button-1>", lambda e: self._start_personalization())
+
 
         self.import_btn = tk.Label(
             btn_box, text="↑ Import JSON", font=("Segoe UI", 8, "bold"),
@@ -209,6 +218,10 @@ class CalibrationPanel(tk.Frame):
         self.persist_summary_lbl.pack(fill="both", expand=True)
 
         self.refresh_from_config()
+
+    def _start_personalization(self):
+        if callable(self.on_personalize_callback):
+            self.on_personalize_callback()    
 
     def _build_slider_card(self, parent, title, desc, key, min_val, max_val, default, step, fmt_fn):
         card = tk.Frame(parent, padx=18, pady=12, highlightthickness=1)

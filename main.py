@@ -28,6 +28,8 @@ from pynput.keyboard import Key, Controller as KeyController
 from pynput.mouse import Controller as MouseController
 from calibration_panel import CalibrationPanel
 from error_handler import ErrorHandler
+from personalization import PersonalizationEngine
+
 
 
 cv2.setUseOptimized(True)
@@ -98,6 +100,9 @@ class ThreadedCameraStream:
         self.measured_cam_fps = 0.0
         self._last_cam_time = time.perf_counter()
         self._open_lock = threading.Lock()
+
+        self.personalization_engine = PersonalizationEngine()
+        self.failure_log = {"too_fast": 0, "low_confidence": 0, "no_hand": 0}
 
         self.lock = threading.Lock()
         self.running = True
@@ -4436,7 +4441,8 @@ class WaveDesktopApp:
             on_change_callback=self._on_calibration_changed,
             on_save_callback=self._on_calibration_changed,
             on_reset_roi=self.reset_roi_bounds,
-            sample_provider=self._get_calibration_sample
+            sample_provider=self._get_calibration_sample,
+            on_personalize_callback=self.personalization_engine.start
         )
 
         self._build_live_presentation_view()
@@ -5600,6 +5606,9 @@ class WaveDesktopApp:
                 self.cached_landmarks, self.cached_hand_score, mean_lat = self.async_tracker.get_latest()
                 now_time = time.time()
 
+                if hasattr(self, "personalization_engine"):
+                    self.personalization_engine.process(self.cached_landmarks, now_time)
+
                 active_title = self.os_dispatcher._get_active_window_title()
                 s_num, deck_t, _ = self.slide_tracker.get_live_slide_info(active_title)
                 self.knowledge_base.set_deck_title(deck_t)
@@ -6160,6 +6169,15 @@ class WaveDesktopApp:
                     self.video_label.configure(image=self.tk_video_img)
         except Exception as e:
             print(f"[WARN] Non-fatal loop recovery: {e}")
+            
+            if hasattr(self, "personalization_engine") and self.personalization_engine.active:
+                if len(self.personalization_engine.scales) > 150: # Roughly 5 seconds of data
+                    results = self.personalization_engine.finish()
+                    if results:
+                        self.config["user_swipe_speed"] = results["user_swipe_speed"]
+                        self.ipc_config.save(self.config)
+                        
+                        messagebox.showinfo("Success", "Personalization Complete! Swipe speed calibrated.")
 
         self.root.after(8, self.update_loop)
 

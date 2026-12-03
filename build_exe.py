@@ -9,7 +9,7 @@ def build():
     command = [
         sys.executable, "-m", "PyInstaller",
         "--noconfirm",
-        "--onefile",
+        "--onedir",
         "--windowed",
         "--name=WAVE",
         # Bundle MediaPipe C++ graph files (.binarypb) and .tflite models
