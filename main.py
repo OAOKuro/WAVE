@@ -330,7 +330,6 @@ class SlideContextTracker:
         self.current_slide = 1
         self.deck_title = "WAVE Presentation"
         self.slide_title = "Slide 1"
-        # Unique FIFO queue of bookmarked slides: e.g., pin 1, 10, 20 -> return pops 1, then 10, then 20
         self.bookmark_queue: deque[int] = deque()
 
     def enqueue_bookmark_slide(self, slide_num: int | None = None) -> int:
@@ -338,6 +337,13 @@ class SlideContextTracker:
         if target not in self.bookmark_queue:
             self.bookmark_queue.append(target)
         return target
+
+    def remove_bookmark_slide(self, slide_num: int | None = None) -> int | None:
+        target = max(1, int(slide_num if slide_num is not None else self.current_slide))
+        if target in self.bookmark_queue:
+            self.bookmark_queue.remove(target)
+            return target
+        return None
 
     def pop_next_bookmark_slide(self) -> int | None:
         if not self.bookmark_queue:
@@ -417,7 +423,6 @@ class SlideContextTracker:
 
     @classmethod
     def capture_current_slide_picture(cls, slide_num: int, label: str = "SLIDE") -> str | None:
-        """Captures the presentation window (or full screen fallback) as a PNG image for the slide."""
         try:
             os.makedirs(SNAPSHOT_DIR, exist_ok=True)
             stamp_file = time.strftime("%Y%m%d_%H%M%S")
@@ -451,7 +456,6 @@ class SlideContextTracker:
                 self.deck_title = cleaned
 
         return self.current_slide, self.deck_title, self.slide_title
-
 
 # ==============================================================================
 # 0D. TRACEABLE SLIDE SESSION LOG, STARRED SLIDES & Q&A PARKING LOT SECTION
@@ -814,8 +818,11 @@ class PredictiveContextSpeechEngine:
         (r"\bbookmarks?\s+slide\b", "bookmark slide"),
         (r"\breturn\s+(?:the\s+)?slide\b", "return slide"),
         (r"\bsafe\s+question\b", "save question"),
-        (r"\bassume\s+(\d{2,3})\b", r"zoom \1"),
-        # Common speech-to-text mishearings
+        (r"\bassume\s+(?:in|out|to)?\s*(\d{2,3})\b", r"zoom \1"),
+        (r"\b(?:zoom|assume)\s+(?:in|out|to)?\s*(?:one|a)\s*hundred\b", "zoom 100"),
+        (r"\b(?:zoom|assume)\s+(?:in|out|to)?\s*two\s*hundred\b", "zoom 200"),
+        (r"\b(?:zoom|assume)\s+(?:in|out|to)?\s*three\s*hundred\b", "zoom 300"),
+        (r"\b(?:zoom|assume)\s+(?:in|out|to)?\s*four\s*hundred\b", "zoom 400"),
         (r"\b(?:stars?\s*light|starla|star\s+the)\s+slide\b", "star slide"),
         (r"\bbuddhist\s+(?:slide|slice|slight)\b", "go to slide"),
     ]
@@ -837,84 +844,82 @@ class PredictiveContextSpeechEngine:
 
     @classmethod
     def extract_sync_current_slide_command(cls, text: str) -> int | None:
-        """Syncs WAVE's current_slide WITHOUT sending keystrokes (e.g., 'this is slide 1', 'on slide 5', 'slide 3')."""
+        """Syncs WAVE's current_slide WITHOUT sending keystrokes.
+        Say 'I am on slide 4' or 'sync slide 4' to fix the tracker if you manually clicked."""
         low = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(text).lower()).strip()
-        words = low.split()
-        if not words or len(words) > 6:
-            return None
-        m = re.fullmatch(
-            r"(?:this\s+is|we\s+are\s+on|i\s+am\s+on|on|current|set\s+slide|mark\s+current)\s+(?:slide|slice|slight)\s+(\w+)",
-            low
-        )
-        if not m and len(words) == 2 and words[0] in {"slide", "slice", "slight"}:
-            m = re.fullmatch(r"(?:slide|slice|slight)\s+(\w+)", low)
+
+        m = re.search(r"(?:this is|we are on|i am on|im on|currently on|now on|set|sync)\s+(?:slide|slice|slight)\s+(\w+)", low)
         if m:
             tok = m.group(1)
             if tok.isdigit():
                 return int(tok)
             if tok in cls.WORD_NUMBERS:
                 return cls.WORD_NUMBERS[tok]
+
+        if len(low.split()) <= 3:
+            m2 = re.search(r"(?:slide|slice|slight)\s+(\w+)", low)
+            if m2:
+                tok = m2.group(1)
+                if tok.isdigit():
+                    return int(tok)
+                if tok in cls.WORD_NUMBERS:
+                    return cls.WORD_NUMBERS[tok]
         return None
 
     @classmethod
     def is_exact_focus_word(cls, text: str) -> bool:
-        cleaned = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(text).lower()).strip()
-        words = cleaned.split()
-        if not words or len(words) > 2:
-            return False
-        return all(w == "focus" for w in words)
+        low = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(text).lower()).strip()
+        return "focus" in low and len(low.split()) <= 4
 
     @classmethod
     def extract_show_questions_command(cls, text: str) -> bool:
-        cleaned = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(text).lower()).strip()
-        words = cleaned.split()
-        if not words or len(words) > 4:
-            return False
-        return cleaned in {
-            "show questions", "show saved questions", "open questions",
-            "view questions", "open log", "show log"
-        }
+        low = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(text).lower()).strip()
+        return any(p in low for p in [
+            "show question", "show saved", "open question",
+            "view question", "open log", "show log", "see question"
+        ])
+
+    @classmethod
+    def extract_close_log_command(cls, text: str) -> bool:
+        low = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(text).lower()).strip()
+        return any(p in low for p in [
+            "close question", "close saved", "close log",
+            "hide log", "close session", "hide question"
+        ])
 
     @classmethod
     def extract_zoom_percent_command(cls, text: str) -> int | None:
-        cleaned = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(text).lower()).strip()
-        m = re.match(r"^(?:zoom|assume)\s+(?:to\s+)?(\d{2,3})(?:\s*percent)?$", cleaned)
+        low = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(text).lower()).strip()
+        m = re.search(r"(?:zoom|assume)(?:\s+(?:in|out|to))?\s+(\d{2,3})\b", low)
         if m:
-            return int(np.clip(int(m.group(1)), 50, 300))
+            return int(np.clip(int(m.group(1)), 50, 400))
         return None
 
     @classmethod
     def extract_zoom_mode_command(cls, text: str) -> str | None:
-        cleaned = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(text).lower()).strip()
-        words = cleaned.split()
-        if not words or len(words) > 3:
-            return None
-        if cleaned in {"unlock zoom", "zoom unlock", "enable zoom"}:
+        low = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(text).lower()).strip()
+        if any(p in low for p in ["unlock zoom", "zoom unlock", "enable zoom"]):
             return "unlock"
-        if cleaned in {"lock zoom", "zoom lock", "disable zoom"}:
+        if any(p in low for p in ["lock zoom", "zoom lock", "disable zoom"]):
             return "lock"
         return None
 
     @classmethod
     def extract_bookmark_command(cls, text: str) -> str | None:
-        cleaned = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(text).lower()).strip()
-        words = cleaned.split()
-        if not words or len(words) > 4:
-            return None
-        if cleaned in {"bookmark slide", "bookmarks slide", "pin slide", "save slide spot"}:
+        low = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(text).lower()).strip()
+        if any(p in low for p in ["unpin", "remove bookmark", "clear bookmark", "remove pin", "delete bookmark"]):
+            return "remove_pin"
+        if any(p in low for p in ["pin slide", "bookmark slide", "save slide spot", "add bookmark"]):
             return "pin"
-        if cleaned in {"return slide", "return the slide", "back to bookmark", "back to pinned slide"}:
+        if any(p in low for p in ["return", "back to bookmark", "back to pin"]):
             return "return"
         return None
 
     @classmethod
     def extract_slide_jump_command(cls, text):
         low = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(text).lower()).strip()
-        words = low.split()
-        if not words or len(words) > 6:
-            return None
         low_dedup = re.sub(r"\b((?:jump|go|got|skip|move|switch|show)\s+(?:to\s+)?(?:slide|slice|slight)\s+\w+)\s+\1\b", r"\1", low)
-        m = re.fullmatch(r"(?:jump|go|got|skip|move|switch|show)\s+(?:to\s+)?(?:slide|slice|slight)\s+(\w+)", low_dedup)
+        m = re.search(r"(?:jump|go|got|skip|move|switch|show)\s+(?:to\s+)?(?:slide|slice|slight)\s+(\w+)", low_dedup)
         if m:
             tok = m.group(1)
             if tok.isdigit():
@@ -926,13 +931,9 @@ class PredictiveContextSpeechEngine:
     @classmethod
     def extract_star_slide_command(cls, text):
         low = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(text).lower()).strip()
-        words = low.split()
-        if not words or len(words) > 4:
-            return None
-        if low in {
-            "star slide", "star this slide", "star it", "star here",
-            "mark slide", "mark this slide", "highlight slide", "highlight this slide"
-        }:
+        if any(p in low for p in ["unstar", "remove star", "unmark", "clear star"]):
+            return "UNSTAR"
+        if any(p in low for p in ["star slide", "star this", "star here", "mark slide", "mark this", "highlight slide"]):
             return "STAR"
         return None
 
@@ -941,19 +942,15 @@ class PredictiveContextSpeechEngine:
         raw = cls.normalize_raw_transcript(text)
         if not raw:
             return None
-        m = re.match(
-            r"^(?:save|safe)\s+(?:a\s+|this\s+)?question[:,\-\s]+(.+)$",
-            raw,
-            flags=re.IGNORECASE,
-        )
-        if not m:
-            m = re.match(
-                r"^(?:park\s+(?:this\s+)?(?:question|q\s*and\s*a|qa|follow\s*up)|question\s+for\s+later)[:,\-\s]+(.+)$",
-                raw,
-                flags=re.IGNORECASE,
-            )
+
+        m = re.search(r"(?:save|safe|park)\s+(?:a\s+|this\s+)?(?:question|q\s*and\s*a|qa|follow\s*up)\s*[:,\-]?\s*(.+)", raw, flags=re.IGNORECASE)
         if m and m.group(1).strip():
             return m.group(1).strip()
+
+        m2 = re.search(r"question\s+for\s+later\s*[:,\-]?\s*(.+)", raw, flags=re.IGNORECASE)
+        if m2 and m2.group(1).strip():
+            return m2.group(1).strip()
+
         return None
 
     @classmethod
@@ -1383,6 +1380,8 @@ class VoiceStickyNoteManager:
         self.last_spoken_word = ""
         self.is_listening = False
         self.note_win = None
+        self.qa_modal = None
+        self.starred_modal = None
         self.status_lbl = None
         self.slide_badge_lbl = None
         self.star_btn_lbl = None
@@ -1442,7 +1441,7 @@ class VoiceStickyNoteManager:
 
     def toggle_notes_window_visibility(self):
         if self.note_win is not None and self.note_win.winfo_exists() and self.note_win.winfo_ismapped():
-            self.note_win.withdraw()
+            self._hide_sticky_window_only()
             return False
         self._show_window()
         return True
@@ -1463,12 +1462,27 @@ class VoiceStickyNoteManager:
             self._show_window()
         all_qa = self.kb.get_all_parked_qa()
 
-        modal = tk.Toplevel(self.root)
+        if self.qa_modal is not None and self.qa_modal.winfo_exists():
+            try:
+                self.qa_modal.destroy()
+            except Exception:
+                pass
+
+        self.qa_modal = modal = tk.Toplevel(self.root)
         modal.title("📌 Saved Audience Questions (Q&A)")
         modal.geometry("560x430")
         modal.configure(bg="#FFFFFF")
         modal.lift()
         modal.focus_force()
+
+        def _on_qa_close():
+            try:
+                modal.destroy()
+            finally:
+                if self.qa_modal is modal:
+                    self.qa_modal = None
+
+        modal.protocol("WM_DELETE_WINDOW", _on_qa_close)
 
         tk.Label(
             modal, text="📌 Saved Questions (Chronological Q&A List)",
@@ -1508,7 +1522,7 @@ class VoiceStickyNoteManager:
             jump_btn.pack(side="right")
 
             def _go(target=q.slide_number):
-                modal.destroy()
+                _on_qa_close()
                 if self.on_jump_to_slide:
                     self.on_jump_to_slide(target)
 
@@ -1523,12 +1537,27 @@ class VoiceStickyNoteManager:
             )
             return
 
-        modal = tk.Toplevel(self.root)
+        if self.starred_modal is not None and self.starred_modal.winfo_exists():
+            try:
+                self.starred_modal.destroy()
+            except Exception:
+                pass
+
+        self.starred_modal = modal = tk.Toplevel(self.root)
         modal.title("⭐ Starred Important Slides")
         modal.geometry("580x460")
         modal.configure(bg="#FFFFFF")
         modal.lift()
         modal.focus_force()
+
+        def _on_star_close():
+            try:
+                modal.destroy()
+            finally:
+                if self.starred_modal is modal:
+                    self.starred_modal = None
+
+        modal.protocol("WM_DELETE_WINDOW", _on_star_close)
 
         tk.Label(
             modal, text="⭐ Starred Slides — Spoken Highlights & Slide Jump",
@@ -1561,7 +1590,7 @@ class VoiceStickyNoteManager:
             jump_btn.pack(side="right")
 
             def _go(target=rec.slide_number):
-                modal.destroy()
+                _on_star_close()
                 if self.on_jump_to_slide:
                     self.on_jump_to_slide(target)
 
@@ -1584,7 +1613,7 @@ class VoiceStickyNoteManager:
         tk.Button(
             bottom, text="📤 Export Starred Slides Only", font=("Segoe UI", 9, "bold"),
             bg="#DC2626", fg="#FFFFFF", relief="flat", padx=14, pady=6, cursor="hand2",
-            command=lambda: (modal.destroy(), self.open_share_dialog(default_starred_only=True))
+            command=lambda: (_on_star_close(), self.open_share_dialog(default_starred_only=True))
         ).pack(side="left")
 
     def park_question_on_current_slide(self, question_text: str, slide_override=None, show_window=False):
@@ -1631,7 +1660,7 @@ class VoiceStickyNoteManager:
         if q_txt and q_txt.strip():
             self.park_question_on_current_slide(q_txt.strip(), slide_override=s_num, show_window=True)
 
-    def toggle_star_current_slide(self, slide_override=None, force_true=False, show_window=False):
+    def toggle_star_current_slide(self, slide_override=None, force_true=False, force_false=False, show_window=False):
         if show_window:
             self._show_window()
         win_t = self.os_dispatcher._get_active_window_title() if self.os_dispatcher else ""
@@ -1640,13 +1669,21 @@ class VoiceStickyNoteManager:
         self.kb.set_deck_title(deck)
 
         curr = self.kb.get_slide_entry(target_s)
-        if force_true and curr.starred:
-            updated = curr
-        else:
+        needs_toggle = False
+        if force_true and not curr.starred:
+            needs_toggle = True
+        elif force_false and curr.starred:
+            needs_toggle = True
+        elif not force_true and not force_false:
+            needs_toggle = True
+
+        if needs_toggle:
             updated = self.kb.toggle_slide_star(target_s)
+        else:
+            updated = curr
 
         stamp = time.strftime("%H:%M:%S")
-        if updated.starred:
+        if updated.starred and needs_toggle:
             pic_path = SlideContextTracker.capture_current_slide_picture(target_s, label="STARRED")
             if pic_path:
                 self.kb.record_slide_snapshot(
@@ -1659,24 +1696,25 @@ class VoiceStickyNoteManager:
         self._refresh_star_button_ui(updated)
         self._update_slide_badge()
 
-        if updated.starred:
-            if self.notes_text_widget is not None and self.notes_text_widget.winfo_exists():
-                if self.notes_text_widget.get("1.0", tk.END).strip():
-                    self.notes_text_widget.insert(tk.END, "\n\n")
-                self.notes_text_widget.insert(tk.END, f"[{stamp} • Slide {target_s}] ", "header_tag")
-                self.notes_text_widget.insert(tk.END, " ⭐ STARRED ", "star_tag")
-                self.notes_text_widget.insert(tk.END, f" Marked Slide #{target_s} as important.")
-                self.notes_text_widget.see(tk.END)
-            self._set_status_safe(f"⭐ Starred Slide #{target_s} & captured slide image", "#B91C1C")
-        else:
-            if self.notes_text_widget is not None and self.notes_text_widget.winfo_exists():
-                if self.notes_text_widget.get("1.0", tk.END).strip():
-                    self.notes_text_widget.insert(tk.END, "\n\n")
-                self.notes_text_widget.insert(tk.END, f"[{stamp} • Slide {target_s}] ", "header_tag")
-                self.notes_text_widget.insert(tk.END, " ☆ UNSTARRED ", "cmd_tag")
-                self.notes_text_widget.insert(tk.END, f" Unstarred Slide #{target_s}.")
-                self.notes_text_widget.see(tk.END)
-            self._set_status_safe(f"Unstarred Slide #{target_s}", "#475569")
+        if needs_toggle:
+            if updated.starred:
+                if self.notes_text_widget is not None and self.notes_text_widget.winfo_exists():
+                    if self.notes_text_widget.get("1.0", tk.END).strip():
+                        self.notes_text_widget.insert(tk.END, "\n\n")
+                    self.notes_text_widget.insert(tk.END, f"[{stamp} • Slide {target_s}] ", "header_tag")
+                    self.notes_text_widget.insert(tk.END, " ⭐ STARRED ", "star_tag")
+                    self.notes_text_widget.insert(tk.END, f" Marked Slide #{target_s} as important.")
+                    self.notes_text_widget.see(tk.END)
+                self._set_status_safe(f"⭐ Starred Slide #{target_s} & captured slide image", "#B91C1C")
+            else:
+                if self.notes_text_widget is not None and self.notes_text_widget.winfo_exists():
+                    if self.notes_text_widget.get("1.0", tk.END).strip():
+                        self.notes_text_widget.insert(tk.END, "\n\n")
+                    self.notes_text_widget.insert(tk.END, f"[{stamp} • Slide {target_s}] ", "header_tag")
+                    self.notes_text_widget.insert(tk.END, " ☆ UNSTARRED ", "cmd_tag")
+                    self.notes_text_widget.insert(tk.END, f" Unstarred Slide #{target_s}.")
+                    self.notes_text_widget.see(tk.END)
+                self._set_status_safe(f"Unstarred Slide #{target_s}", "#475569")
 
     def _refresh_star_button_ui(self, entry: SlideTraceEntry | None = None):
         if self.star_btn_lbl is None or not self.star_btn_lbl.winfo_exists():
@@ -2051,6 +2089,14 @@ class VoiceStickyNoteManager:
     def _hide_sticky_window_only(self):
         if self.note_win is not None and self.note_win.winfo_exists():
             self.note_win.withdraw()
+        for modal_attr in ("qa_modal", "starred_modal"):
+            modal_win = getattr(self, modal_attr, None)
+            if modal_win is not None and modal_win.winfo_exists():
+                try:
+                    modal_win.destroy()
+                except Exception:
+                    pass
+            setattr(self, modal_attr, None)
 
     def _submit_entry_box(self):
         txt = self.entry_var.get().strip()
@@ -2109,6 +2155,11 @@ class VoiceStickyNoteManager:
 
         if PredictiveContextSpeechEngine.extract_show_questions_command(text):
             self.open_saved_questions_dialog(show_log_behind=True)
+            return True
+
+        if PredictiveContextSpeechEngine.extract_close_log_command(text):
+            self._hide_sticky_window_only()
+            self._set_status_safe("Log closed by voice", "#475569")
             return True
 
         if PredictiveContextSpeechEngine.is_exact_focus_word(text):
@@ -2174,8 +2225,12 @@ class VoiceStickyNoteManager:
         if parked_q:
             return self.park_question_on_current_slide(parked_q, slide_override=target_s, show_window=show_window)
 
-        if PredictiveContextSpeechEngine.extract_star_slide_command(text):
+        star_cmd = PredictiveContextSpeechEngine.extract_star_slide_command(text)
+        if star_cmd == "STAR":
             self.toggle_star_current_slide(slide_override=target_s, force_true=True, show_window=show_window)
+            return True
+        elif star_cmd == "UNSTAR":
+            self.toggle_star_current_slide(slide_override=target_s, force_false=True, show_window=show_window)
             return True
 
         self.kb.record_spoken_segment(target_s, text, timestamp=stamp)
@@ -2853,8 +2908,6 @@ class IPCConfigManager:
             self.last_sync_time = time.time()
         return self.state
 
-
-
 # ==============================================================================
 # 3. OS KEYBOARD & SLIDE DISPATCHER SECTION
 # ==============================================================================
@@ -2897,29 +2950,27 @@ class OSActionDispatcher:
         if not t:
             return "generic_web"
 
-        # 1. ALWAYS detect Canva first if it's explicitly in the title
         if "canva" in t:
             return "canva"
 
-        # 2. Check if this is running inside a Web Browser
         is_browser = any(b in t for b in ("chrome", "edge", "firefox", "brave", "opera", "safari"))
-        
+
         if is_browser:
             if ".pdf" in t:
                 return "pdf"
             if "figma" in t:
                 return "figma"
-            
-            # CRITICAL FIX: If a browser tab says .pptx, it is NOT desktop PowerPoint.
-            # It is Google Slides / Office Web. We MUST treat it as google_slides so it sends Ctrl+Shift+F5.
+
             if any(k in t for k in (".pptx", ".ppt", "powerpoint", "google slides", "slides.com")) or re.search(r"-\s*slides\b", t):
                 return "google_slides"
-            
-            # If it's a browser tab but none of the above match, it's almost certainly Canva or another web presentation.
-            # (Fixes Canva tabs named e.g., "Fruit Vision - Presentation - Google Chrome")
-            return "canva"
 
-        # 3. If NOT a browser, check for Native Desktop Applications
+            if "presentation" in t:
+                return "canva"
+
+            return "generic_web"
+
+        if "canva" in t:
+            return "canva"
         if any(k in t for k in ("powerpoint", ".pptx", ".ppt")):
             return "powerpoint"
         if "keynote" in t:
@@ -2936,71 +2987,20 @@ class OSActionDispatcher:
         return "generic_web"
 
     def refresh_active_platform(self, min_interval=0.25):
-        """Continuously reads foreground and open presentation window titles."""
+        """Reads ONLY the foreground window (trusting the user's manual click)."""
         now = time.perf_counter()
         if (now - self._last_platform_poll) < min_interval and self.current_window_title:
             return self.current_platform, self.current_window_title
         self._last_platform_poll = now
 
         fg_title = self._get_active_window_title()
-        _, pres_title = SlideContextTracker.find_open_presentation_window()
-
-        fg_plat = self.detect_presentation_platform(fg_title)
-        pres_plat = self.detect_presentation_platform(pres_title)
-
-        if pres_plat == "canva" or fg_plat == "canva":
-            self.current_window_title = pres_title if pres_plat == "canva" else fg_title
-            self.current_platform = "canva"
-        elif pres_title and fg_plat == "generic_web" and not any(
-            k in (fg_title or "").lower()
-            for k in SlideContextTracker.IGNORE_KEYWORDS
-        ):
-            self.current_window_title = pres_title
-            self.current_platform = pres_plat
-        elif fg_title:
-            self.current_window_title = fg_title
-            self.current_platform = (
-                fg_plat if fg_plat != "generic_web" or not pres_title
-                else pres_plat
-            )
-        elif pres_title:
-            self.current_window_title = pres_title
-            self.current_platform = pres_plat
+        self.current_window_title = fg_title
+        self.current_platform = self.detect_presentation_platform(fg_title)
 
         return self.current_platform, self.current_window_title
 
     def _focus_presentation_window(self):
-        if os.name != "nt":
-            plat, title = self.refresh_active_platform(min_interval=0.0)
-            return title, plat
-
-        try:
-            fg_hwnd, fg_title = self._get_active_window_title_and_hwnd()
-            fg_plat = self.detect_presentation_platform(fg_title)
-            pres_hwnd, pres_title = SlideContextTracker.find_open_presentation_window()
-
-            if pres_hwnd and fg_hwnd != pres_hwnd and fg_plat == "generic_web":
-                user32 = ctypes.windll.user32
-                if user32.IsIconic(pres_hwnd):
-                    user32.ShowWindow(pres_hwnd, 9)
-                user32.SetForegroundWindow(pres_hwnd)
-                time.sleep(0.08)
-                fg_hwnd, fg_title = self._get_active_window_title_and_hwnd()
-                fg_plat = self.detect_presentation_platform(fg_title)
-
-            chosen_title = fg_title if fg_plat != "generic_web" else (pres_title or fg_title or "")
-            plat = fg_plat if fg_plat != "generic_web" else self.detect_presentation_platform(chosen_title)
-            
-            # Lock Canva context so it doesn't break when you click away
-            if plat == "generic_web" and self.current_platform == "canva":
-                plat = "canva"
-                
-            self.current_platform = plat
-            self.current_window_title = chosen_title
-            return chosen_title, plat
-        except Exception:
-            pass
-
+        """Returns (title, platform) to match exact tuple unpacking."""
         plat, title = self.refresh_active_platform(min_interval=0.0)
         return title, plat
 
@@ -3018,12 +3018,16 @@ class OSActionDispatcher:
                 try:
                     if reset_100:
                         pyautogui.press('0')
+                        pyautogui.press('num0')
                     else:
                         scroll_units = 120 * steps if ticks > 0 else -120 * steps
                         pyautogui.scroll(scroll_units)
                         key_sym = '+' if ticks > 0 else '-'
+                        num_sym = 'numadd' if ticks > 0 else 'numsubtract'
                         for _ in range(steps):
                             pyautogui.press(key_sym)
+                            pyautogui.press(num_sym)
+                            time.sleep(0.015)
                 finally:
                     pyautogui.keyUp('ctrl')
             else:
@@ -3037,6 +3041,7 @@ class OSActionDispatcher:
                         for _ in range(steps):
                             self.keyboard.press(key_char)
                             self.keyboard.release(key_char)
+                            time.sleep(0.015)
 
             self.last_emulated_time = time.time()
         except Exception as e:
@@ -3046,13 +3051,13 @@ class OSActionDispatcher:
         if ticks == 0:
             return "None"
         steps = min(abs(int(ticks)), 4)
-        self.zoom_percent = int(np.clip(self.zoom_percent + (25 * int(ticks)), 50, 300))
+        self.zoom_percent = int(np.clip(self.zoom_percent + (25 * int(ticks)), 50, 400))
         self.last_emulated_time = time.time()
         threading.Thread(target=self._async_zoom_worker, args=(steps, ticks, False), daemon=True).start()
         return "Ctrl + Plus (Zoom In)" if ticks > 0 else "Ctrl + Minus (Zoom Out)"
 
     def execute_zoom_percent(self, target_percent: int):
-        target = int(np.clip(target_percent, 50, 300))
+        target = int(np.clip(target_percent, 50, 400))
         self.last_emulated_time = time.time()
         if target == 100:
             self.zoom_percent = 100
@@ -3061,7 +3066,9 @@ class OSActionDispatcher:
         diff_steps = int(round((target - self.zoom_percent) / 25.0))
         self.zoom_percent = target
         if diff_steps != 0:
-            threading.Thread(target=self._async_zoom_worker, args=(min(abs(diff_steps), 8), 1 if diff_steps > 0 else -1, False), daemon=True).start()
+            steps = min(abs(diff_steps), 16)
+            direction = 1 if diff_steps > 0 else -1
+            threading.Thread(target=self._async_zoom_worker, args=(steps, direction, False), daemon=True).start()
         return f"Zoom to {target}%"
 
     # --------------------------------------------------------------------------
@@ -3072,7 +3079,7 @@ class OSActionDispatcher:
         try:
             self.last_emulated_time = time.time()
             _, platform = self._focus_presentation_window()
-            time.sleep(0.1)  # Brief pause to ensure focus has landed
+            time.sleep(0.1)
 
             if enter_mode:
                 if platform == "google_slides":
@@ -3084,15 +3091,14 @@ class OSActionDispatcher:
                                 self.keyboard.press(Key.enter)
                                 self.keyboard.release(Key.enter)
                     else:
-                        # SAFE Google Slides trigger: Ctrl + Shift + F5. Never reloads the browser!
                         if HAS_PYAUTOGUI:
-                            pyautogui.hotkey('ctrl', 'shift', 'f5')
+                            pyautogui.hotkey('ctrl', 'f5')
                         else:
-                            with self.keyboard.pressed(Key.ctrl), self.keyboard.pressed(Key.shift):
+                            with self.keyboard.pressed(Key.ctrl):
                                 self.keyboard.press(Key.f5)
                                 self.keyboard.release(Key.f5)
 
-                elif platform in ("canva", "generic_web"):
+                elif platform == "canva":
                     if sys.platform == "darwin":
                         if HAS_PYAUTOGUI:
                             pyautogui.hotkey('command', 'option', 'p')
@@ -3139,13 +3145,13 @@ class OSActionDispatcher:
         self.slideshow_active = not self.slideshow_active
         self.last_emulated_time = time.time()
         platform, _ = self.refresh_active_platform(min_interval=0.0)
-        
+
         threading.Thread(
             target=self._async_toggle_slideshow_worker,
             args=(self.slideshow_active,),
             daemon=True
         ).start()
-        
+
         if self.slideshow_active:
             return f"Enter Slideshow ({platform.replace('_', ' ').title()})"
         return "Exit Slideshow (Esc)"
@@ -3176,13 +3182,13 @@ class OSActionDispatcher:
     def _async_jump_slide_worker(self, target_slide, current_slide=1):
         try:
             self.last_emulated_time = time.time()
-            _, platform = self._focus_presentation_window()
+            title, platform = self._focus_presentation_window()
 
             target_n = max(1, int(target_slide))
             curr_n = max(1, int(current_slide))
             delta = target_n - curr_n
 
-            if platform in ("canva", "keynote", "figma", "generic_web"):
+            if platform in ("canva", "keynote", "figma"):
                 if delta != 0:
                     self._step_arrows(delta)
 
@@ -3275,6 +3281,7 @@ class OSActionDispatcher:
 
         return mapped_key
 
+    
 # ==============================================================================
 # 4. SIGNAL SMOOTHING FILTER (EMA) SECTION
 # ==============================================================================
@@ -4031,6 +4038,7 @@ class WaveDesktopApp:
 
         self.draw_arm_start = 0.0
         self.DRAW_ARM_DURATION = 0.25
+        self.last_draw_time = 0.0
 
         self.global_cooldown_until = 0.0
         self.zoom_release_grace_until = 0.0
@@ -4512,6 +4520,18 @@ class WaveDesktopApp:
                 custom_action=f"Pinned Slide #{pinned} (Queue: {q_str})",
                 custom_key=f"📌 Pin #{pinned}"
             )
+        elif action == "remove_pin":
+            s_num = self.slide_tracker.current_slide
+            removed = self.slide_tracker.remove_bookmark_slide(s_num)
+            if removed:
+                q_str = " → ".join(f"#{x}" for x in self.slide_tracker.bookmark_queue) or "Empty"
+                self._refresh_bookmark_pills()
+                self.voice_notes.log_bookmark_event(f"Removed Pin for Slide #{removed} (Queue: {q_str})", removed)
+                self._update_telemetry_card(
+                    "Right Swipe", 99.0,
+                    custom_action=f"Removed Pin #{removed}",
+                    custom_key=f"❌ Unpin #{removed}"
+                )
         else:
             target = self.slide_tracker.pop_next_bookmark_slide()
             self._refresh_bookmark_pills()
@@ -5440,6 +5460,9 @@ class WaveDesktopApp:
                         self.zoom_controller.unlocked
                     )
 
+                    if self.air_canvas.is_drawing_active:
+                        self.last_draw_time = now_time
+
                     if not recognition_on:
                         self.thumb_hold_start = 0.0
                         self.peace_hold_start = 0.0
@@ -5548,11 +5571,35 @@ class WaveDesktopApp:
                             self.vision_engine.star_latched = False
                             self.star_hold_start = 0.0
 
+                        four_finger_toggled_this_frame = False
+                        if hand_valid and not self.air_canvas.is_drawing_active:
+                            if is_four_finger and not self.vision_engine.zoom_lock_latched and (now_time - self.last_zoom_lock_toggle_time) > 1.2:
+                                if self.zoom_lock_hold_start == 0.0:
+                                    self.zoom_lock_hold_start = now_time
+                                held_z = now_time - self.zoom_lock_hold_start
+                                rem_z = max(0.0, self.ZOOM_LOCK_HOLD_DURATION - held_z)
+                                next_z_word = "LOCK" if self.zoom_controller.unlocked else "UNLOCK"
+                                self.direction_banner_text = f"HOLD 4 FINGERS TO {next_z_word} ZOOM ({rem_z:.1f}s)"
+                                if held_z >= self.ZOOM_LOCK_HOLD_DURATION:
+                                    self.last_zoom_lock_toggle_time = now_time
+                                    self.zoom_lock_hold_start = 0.0
+                                    self.vision_engine.zoom_lock_latched = True
+                                    self.global_cooldown_until = now_time + 0.85
+                                    self.zoom_release_grace_until = now_time + 0.45
+                                    self._toggle_zoom_unlocked()
+                                    four_finger_toggled_this_frame = True
+                            elif is_four_finger and self.vision_engine.zoom_lock_latched:
+                                z_state_txt = "ZOOM UNLOCKED" if self.zoom_controller.unlocked else "ZOOM LOCKED"
+                                self.direction_banner_text = f"{z_state_txt} (RELEASE 4 FINGERS)"
+                                four_finger_toggled_this_frame = True
+
                         if (
                             hand_valid and
                             now_time >= self.global_cooldown_until and
                             now_time >= self.zoom_release_grace_until and
                             not self.air_canvas.is_drawing_active and
+                            not four_finger_toggled_this_frame and
+                            not is_four_finger and
                             not candidate_pinch and
                             self.zoom_controller.state in (TabletPinchZoomController.STATE_LOCKED, TabletPinchZoomController.STATE_IDLE) and
                             (velocity_swipe is not None or static_dir_gesture is not None)
@@ -5597,24 +5644,6 @@ class WaveDesktopApp:
                                     self.vision_engine.reset_tracking()
 
                         elif hand_valid:
-                            if is_four_finger and not self.vision_engine.zoom_lock_latched and (now_time - self.last_zoom_lock_toggle_time) > 1.5:
-                                if self.zoom_lock_hold_start == 0.0:
-                                    self.zoom_lock_hold_start = now_time
-                                else:
-                                    held_z = now_time - self.zoom_lock_hold_start
-                                    rem_z = max(0.0, self.ZOOM_LOCK_HOLD_DURATION - held_z)
-                                    next_z_word = "LOCK" if self.zoom_controller.unlocked else "UNLOCK"
-                                    self.direction_banner_text = f"HOLD 4 FINGERS TO {next_z_word} ZOOM ({rem_z:.1f}s)"
-                                    if held_z >= self.ZOOM_LOCK_HOLD_DURATION:
-                                        self.last_zoom_lock_toggle_time = now_time
-                                        self.zoom_lock_hold_start = 0.0
-                                        self.vision_engine.zoom_lock_latched = True
-                                        self.global_cooldown_until = now_time + 0.90
-                                        self._toggle_zoom_unlocked()
-                            elif is_four_finger and self.vision_engine.zoom_lock_latched:
-                                z_state_txt = "ZOOM UNLOCKED" if self.zoom_controller.unlocked else "ZOOM LOCKED"
-                                self.direction_banner_text = f"{z_state_txt} (RELEASE 4 FINGERS)"
-
                             zoom_state = self.zoom_controller.state
                             zoom_ticks = 0
                             smoothed_ratio = 0.0
@@ -5622,7 +5651,8 @@ class WaveDesktopApp:
                             zoom_conf_pct = 0.0
 
                             if (
-                                not is_thumbs_up and not is_peace and not is_static_undo and not is_static_star and not is_four_finger and
+                                not is_thumbs_up and not is_peace and not is_static_undo and not is_static_star and
+                                not is_four_finger and not four_finger_toggled_this_frame and
                                 zoom_enabled
                             ):
                                 zoom_state, zoom_ticks, smoothed_ratio, zoom_label, zoom_conf_pct = self.zoom_controller.update(
@@ -5670,7 +5700,8 @@ class WaveDesktopApp:
                                     now_time >= self.global_cooldown_until and
                                     now_time >= self.undo_draw_cooldown_until and
                                     not candidate_pinch and
-                                    not is_peace and not is_thumbs_up and not is_static_undo and not is_static_star and not is_four_finger and
+                                    not is_peace and not is_thumbs_up and not is_static_undo and not is_static_star and
+                                    not is_four_finger and not four_finger_toggled_this_frame and
                                     (self.air_canvas.is_drawing_active or abs(norm_vel_x) < 0.75) and
                                     self.vision_engine.is_index_draw_pose(
                                         self.cached_landmarks,
@@ -5747,22 +5778,34 @@ class WaveDesktopApp:
                                     else:
                                         held_s = now_time - self.star_hold_start
                                         rem_s = max(0.0, self.STAR_HOLD_DURATION - held_s)
-                                        self.direction_banner_text = f"HOLD PINKY TO STAR SLIDE #{s_num} ({rem_s:.1f}s)"
+                                        curr_entry = self.knowledge_base.get_slide_entry(s_num)
+                                        star_action_lbl = "UNSTAR" if curr_entry.starred else "STAR"
+                                        self.direction_banner_text = f"HOLD PINKY TO {star_action_lbl} SLIDE #{s_num} ({rem_s:.1f}s)"
                                         if held_s >= self.STAR_HOLD_DURATION:
                                             self.last_star_trigger_time = now_time
                                             self.star_hold_start = 0.0
                                             self.vision_engine.star_latched = True
                                             self.global_cooldown_until = now_time + 0.8
                                             self.voice_notes.toggle_star_current_slide(
-                                                slide_override=s_num, force_true=True, show_window=False
+                                                slide_override=s_num, show_window=False
                                             )
-                                            self._update_telemetry_card(
-                                                "Open Palm", 99.0,
-                                                custom_action=f"Starred Slide #{s_num} (Important)",
-                                                custom_key="⭐ Starred"
-                                            )
+                                            now_starred = self.knowledge_base.get_slide_entry(s_num).starred
+                                            if now_starred:
+                                                self._update_telemetry_card(
+                                                    "Open Palm", 99.0,
+                                                    custom_action=f"Starred Slide #{s_num} (Important)",
+                                                    custom_key="⭐ Starred"
+                                                )
+                                            else:
+                                                self._update_telemetry_card(
+                                                    "Open Palm", 99.0,
+                                                    custom_action=f"Unstarred Slide #{s_num}",
+                                                    custom_key="☆ Unstarred"
+                                                )
                                 elif is_static_star and self.vision_engine.star_latched:
-                                    self.direction_banner_text = f"SLIDE #{s_num} STARRED (RELEASE PINKY)"
+                                    now_starred = self.knowledge_base.get_slide_entry(s_num).starred
+                                    state_txt = "STARRED" if now_starred else "UNSTARRED"
+                                    self.direction_banner_text = f"SLIDE #{s_num} {state_txt} (RELEASE PINKY)"
 
                                 if now_time >= self.global_cooldown_until and not self.air_canvas.is_drawing_active:
                                     if is_peace and not self.vision_engine.peace_latched and (now_time - self.last_peace_trigger_time) > 2.0:
@@ -5802,11 +5845,13 @@ class WaveDesktopApp:
                                     else:
                                         self.thumb_hold_start = 0.0
 
+                    time_since_draw = now_time - self.last_draw_time
                     open_palm_enabled = gesture_states.get("Open Palm", True)
                     is_open_palm = (
                         open_palm_enabled and
                         in_presenter_roi and
                         abs(norm_vel_x) < 0.90 and
+                        time_since_draw > 1.2 and
                         self.vision_engine.is_strict_open_palm(
                             self.cached_landmarks,
                             zoom_active=(self.zoom_controller.state not in (TabletPinchZoomController.STATE_LOCKED, TabletPinchZoomController.STATE_IDLE))
