@@ -22,7 +22,7 @@ import tkinter as tk
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog
-from PIL import Image, ImageTk, ImageDraw, ImageGrab
+from PIL import Image, ImageTk, ImageDraw, ImageFont, ImageGrab
 from collections import deque
 from pynput.keyboard import Key, Controller as KeyController
 from pynput.mouse import Controller as MouseController
@@ -515,6 +515,7 @@ class SpokenSlideSegment:
     timestamp: str
     raw_text: str
     clean_text: str
+    seq: int = 0
 
 
 @dataclass
@@ -523,6 +524,7 @@ class ParkedQAItem:
     slide_number: int
     timestamp: str
     question_text: str
+    seq: int = 0
 
 
 @dataclass
@@ -530,6 +532,7 @@ class SlideTraceEntry:
     slide_number: int
     starred: bool = False
     starred_at: str = ""
+    starred_seq: int = 0
     segments: list[SpokenSlideSegment] = field(default_factory=list)
     snapshots: list[dict] = field(default_factory=list)
     qa_items: list[ParkedQAItem] = field(default_factory=list)
@@ -552,6 +555,11 @@ class TraceableSlideKnowledgeBase:
         self.session_dir.mkdir(parents=True, exist_ok=True)
         self.json_path = self.session_dir / "traceable_slide_notes.json"
         self.slides: dict[int, SlideTraceEntry] = {}
+        self._event_seq = 0
+
+    def _next_seq_unlocked(self) -> int:
+        self._event_seq += 1
+        return self._event_seq
 
     def set_deck_title(self, title: str):
         clean = (title or "").strip()
@@ -593,6 +601,7 @@ class TraceableSlideKnowledgeBase:
                 timestamp=timestamp or time.strftime("%H:%M:%S"),
                 raw_text=str(raw_text).strip(),
                 clean_text=cleaned,
+                seq=self._next_seq_unlocked(),
             )
             entry.segments.append(seg)
             self._persist_unlocked()
@@ -609,6 +618,7 @@ class TraceableSlideKnowledgeBase:
                 slide_number=entry.slide_number,
                 timestamp=timestamp or time.strftime("%H:%M:%S"),
                 question_text=cleaned,
+                seq=self._next_seq_unlocked(),
             )
             entry.qa_items.append(qa)
             self._persist_unlocked()
@@ -627,6 +637,7 @@ class TraceableSlideKnowledgeBase:
                 "caption": caption.strip() or f"Slide image ({Path(snapshot_path).name})",
                 "path": str(Path(snapshot_path).resolve()),
                 "bbox": bbox,
+                "seq": self._next_seq_unlocked(),
             }
             entry.snapshots.append(snap_rec)
             self._persist_unlocked()
@@ -635,12 +646,18 @@ class TraceableSlideKnowledgeBase:
         with self.lock:
             entry = self._get_or_create_slide_unlocked(slide_number)
             entry.starred = not entry.starred
-            entry.starred_at = time.strftime("%H:%M:%S") if entry.starred else ""
+            if entry.starred:
+                entry.starred_at = time.strftime("%H:%M:%S")
+                entry.starred_seq = self._next_seq_unlocked()
+            else:
+                entry.starred_at = ""
+                entry.starred_seq = 0
             self._persist_unlocked()
             return SlideTraceEntry(
                 slide_number=entry.slide_number,
                 starred=entry.starred,
                 starred_at=entry.starred_at,
+                starred_seq=entry.starred_seq,
                 segments=list(entry.segments),
                 snapshots=list(entry.snapshots),
                 qa_items=list(entry.qa_items),
@@ -656,6 +673,7 @@ class TraceableSlideKnowledgeBase:
                 slide_number=entry.slide_number,
                 starred=entry.starred,
                 starred_at=entry.starred_at,
+                starred_seq=entry.starred_seq,
                 segments=list(entry.segments),
                 snapshots=list(entry.snapshots),
                 qa_items=list(entry.qa_items),
@@ -668,6 +686,7 @@ class TraceableSlideKnowledgeBase:
                     slide_number=v.slide_number,
                     starred=v.starred,
                     starred_at=v.starred_at,
+                    starred_seq=v.starred_seq,
                     segments=list(v.segments),
                     snapshots=list(v.snapshots),
                     qa_items=list(v.qa_items),
@@ -683,39 +702,60 @@ class TraceableSlideKnowledgeBase:
             items: list[ParkedQAItem] = []
             for _, v in sorted(self.slides.items()):
                 items.extend(v.qa_items)
-            items.sort(key=lambda q: (q.timestamp, q.qa_id))
+            items.sort(key=lambda q: (q.timestamp, q.seq, q.qa_id))
             return items
 
     @staticmethod
     def get_chronological_items_for_slide(rec: SlideTraceEntry) -> list[dict]:
-        """Merges spoken segments, parked Q&A items, and slide/ink images in chronological HH:MM:SS order."""
+        """Merges spoken segments, parked Q&A items, star events, and slide/ink images in strict chronological order."""
         events: list[dict] = []
+        if rec.starred and rec.starred_at:
+            events.append({
+                "kind": "star",
+                "slide_number": rec.slide_number,
+                "timestamp": rec.starred_at,
+                "order": rec.starred_seq or 0,
+                "text": f"Marked Slide #{rec.slide_number} as important.",
+            })
         for idx, seg in enumerate(rec.segments):
             events.append({
                 "kind": "speech",
+                "slide_number": rec.slide_number,
                 "timestamp": seg.timestamp or "00:00:00",
-                "order": idx,
+                "order": seg.seq if seg.seq else idx,
                 "text": seg.clean_text,
             })
         base_q = len(rec.segments)
         for idx, q in enumerate(rec.qa_items):
             events.append({
                 "kind": "qa",
+                "slide_number": rec.slide_number,
                 "timestamp": q.timestamp or "00:00:00",
-                "order": base_q + idx,
+                "order": q.seq if q.seq else (base_q + idx),
                 "text": q.question_text,
             })
         base_s = base_q + len(rec.qa_items)
         for idx, sp in enumerate(rec.snapshots):
             events.append({
                 "kind": "snapshot",
+                "slide_number": rec.slide_number,
                 "timestamp": sp.get("timestamp") or "00:00:00",
-                "order": base_s + idx,
+                "order": sp.get("seq") or (base_s + idx),
                 "caption": sp.get("caption", ""),
                 "path": sp.get("path", ""),
             })
         events.sort(key=lambda e: (e["timestamp"], e["order"]))
         return events
+
+    def get_session_timeline_chronological(self, starred_only: bool = False) -> list[dict]:
+        """Returns every event across all slides strictly in chronological order (oldest at top -> newest at bottom)."""
+        all_events: list[dict] = []
+        for rec in self.get_all_slides_sorted():
+            if starred_only and not rec.starred:
+                continue
+            all_events.extend(self.get_chronological_items_for_slide(rec))
+        all_events.sort(key=lambda e: (e["timestamp"], e["order"], e["slide_number"]))
+        return all_events
 
     def has_any_content(self) -> bool:
         with self.lock:
@@ -727,6 +767,7 @@ class TraceableSlideKnowledgeBase:
     def clear_all_slides(self):
         with self.lock:
             self.slides.clear()
+            self._event_seq = 0
             self._persist_unlocked()
 
     def _persist_unlocked(self):
@@ -741,6 +782,7 @@ class TraceableSlideKnowledgeBase:
                         "slide_number": v.slide_number,
                         "starred": v.starred,
                         "starred_at": v.starred_at,
+                        "starred_seq": v.starred_seq,
                         "segments": [asdict(s) for s in v.segments],
                         "snapshots": v.snapshots,
                         "qa_items": [asdict(q) for q in v.qa_items],
@@ -758,7 +800,7 @@ class TraceableSlideKnowledgeBase:
             deck = self.deck_title
             sess = self.session_id
             entries = [v for _, v in sorted(self.slides.items())]
-            parked_all = sorted([q for v in entries for q in v.qa_items], key=lambda q: q.timestamp)
+            parked_all = sorted([q for v in entries for q in v.qa_items], key=lambda q: (q.timestamp, q.seq))
 
         lines = [
             f"# {deck} — Presentation Session Log",
@@ -789,7 +831,9 @@ class TraceableSlideKnowledgeBase:
             timeline = self.get_chronological_items_for_slide(rec)
             if timeline:
                 for ev in timeline:
-                    if ev["kind"] == "speech":
+                    if ev["kind"] == "star":
+                        lines.append(f"- `[{ev['timestamp']}]` **⭐ STARRED:** {ev['text']}")
+                    elif ev["kind"] == "speech":
                         lines.append(f"- `[{ev['timestamp']}]` {ev['text']}")
                     elif ev["kind"] == "qa":
                         lines.append(f"- `[{ev['timestamp']}]` **📌 PARKED Q&A:** {ev['text']}")
@@ -864,7 +908,7 @@ class PredictiveContextSpeechEngine:
         (r"\bf\s*p\s*s\b", "FPS"),
         (r"\bc\s*l\s*a\s*h\s*e\b", "CLAHE"),
         (r"\bbookmarks?\s+slide\b", "bookmark slide"),
-        (r"\breturn\s+(?:the\s+)?slide\b", "return slide"),
+        (r"\breturn\s+(?:the\s+)?(?:slide|slice|slight)\b", "return slide"),
         (r"\bsafe\s+question\b", "save question"),
         (r"\bassume\s+(?:in|out|to)?\s*(\d{2,3})\b", r"zoom \1"),
         (r"\b(?:zoom|assume)\s+(?:in|out|to)?\s*(?:one|a)\s*hundred\b", "zoom 100"),
@@ -884,6 +928,11 @@ class PredictiveContextSpeechEngine:
         "thirty": 30, "forty": 40, "fifty": 50
     }
 
+    SENTENCE_CLAUSE_MARKERS = re.compile(
+        r"\b(?:because|since|so that|in order to|we need to|we should|i want to|i need to|let us|let's|where|which|that|when|if|although|though)\b",
+        flags=re.IGNORECASE,
+    )
+
     @classmethod
     def normalize_raw_transcript(cls, raw_text: str) -> str:
         text = str(raw_text or "").strip()
@@ -892,13 +941,32 @@ class PredictiveContextSpeechEngine:
         return re.sub(r"\s+", " ", text).strip()
 
     @classmethod
+    def _is_likely_spoken_sentence(cls, raw_text: str, cleaned_cmd: str) -> bool:
+        """Returns True when the utterance looks like natural speech/explanation rather than a standalone command."""
+        raw_low = re.sub(r"[^\w\s]", " ", str(raw_text or "").lower()).strip()
+        raw_low = re.sub(r"\s+", " ", raw_low)
+        if not raw_low:
+            return False
+        if cls.SENTENCE_CLAUSE_MARKERS.search(raw_low):
+            return True
+        raw_words = raw_low.split()
+        cmd_words = cleaned_cmd.split() if cleaned_cmd else []
+        # Allow up to 2 polite/filler words around a command; longer utterances are treated as normal speech
+        if len(raw_words) > len(cmd_words) + 2:
+            return True
+        return False
+
+    @classmethod
     def _clean_command_utterance(cls, text: str) -> str:
         """Normalizes and strips optional polite prefixes/suffixes so standalone commands match
         while regular sentences containing command words stay as spoken transcripts."""
-        low = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(text).lower()).strip()
+        raw_str = str(text or "").strip()
+        low = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(raw_str).lower()).strip()
         low = re.sub(r"\s+", " ", low)
         low = re.sub(r"^(?:please|can you|could you|hey wave|wave|okay|ok)\s+", "", low).strip()
         low = re.sub(r"\s+(?:please|now)$", "", low).strip()
+        if cls._is_likely_spoken_sentence(raw_str, low):
+            return ""
         return low
 
     @classmethod
@@ -906,6 +974,8 @@ class PredictiveContextSpeechEngine:
         """Syncs WAVE's current_slide WITHOUT sending keystrokes.
         Say 'I am on slide 4' or 'sync slide 4' to fix the tracker if you manually clicked."""
         low = cls._clean_command_utterance(text)
+        if not low:
+            return None
 
         m = re.fullmatch(r"(?:this is|we are on|i am on|im on|currently on|now on|set|sync)\s+(?:slide|slice|slight)\s+(\w+)", low)
         if m:
@@ -951,6 +1021,8 @@ class PredictiveContextSpeechEngine:
     @classmethod
     def extract_zoom_percent_command(cls, text: str) -> int | None:
         low = cls._clean_command_utterance(text)
+        if not low:
+            return None
         m = re.fullmatch(r"(?:zoom|assume)(?:\s+(?:in|out|to))?\s+(\d{2,3})(?:\s*percent)?", low)
         if m:
             return int(np.clip(int(m.group(1)), 50, 400))
@@ -959,6 +1031,8 @@ class PredictiveContextSpeechEngine:
     @classmethod
     def extract_zoom_mode_command(cls, text: str) -> str | None:
         low = cls._clean_command_utterance(text)
+        if not low:
+            return None
         if low in {"unlock zoom", "zoom unlock", "enable zoom"}:
             return "unlock"
         if low in {"lock zoom", "zoom lock", "disable zoom"}:
@@ -968,6 +1042,8 @@ class PredictiveContextSpeechEngine:
     @classmethod
     def extract_bookmark_command(cls, text: str) -> str | None:
         low = cls._clean_command_utterance(text)
+        if not low:
+            return None
         if low in {"unpin", "unpin slide", "remove bookmark", "clear bookmark", "remove pin", "delete bookmark"}:
             return "remove_pin"
         if low in {"pin", "pin slide", "bookmark", "bookmark slide", "save slide spot", "add bookmark"}:
@@ -979,6 +1055,8 @@ class PredictiveContextSpeechEngine:
     @classmethod
     def extract_slide_jump_command(cls, text):
         low = cls._clean_command_utterance(text)
+        if not low:
+            return None
         low_dedup = re.sub(r"\b((?:jump|go|got|skip|move|switch|show)\s+(?:to\s+)?(?:slide|slice|slight)\s+\w+)\s+\1\b", r"\1", low)
         m = re.fullmatch(r"(?:jump|go|got|skip|move|switch|show)\s+(?:to\s+)?(?:slide|slice|slight)\s+(\w+)", low_dedup)
         if m:
@@ -992,6 +1070,8 @@ class PredictiveContextSpeechEngine:
     @classmethod
     def extract_star_slide_command(cls, text):
         low = cls._clean_command_utterance(text)
+        if not low:
+            return None
         if low in {"unstar", "unstar slide", "unstar this", "unstar this slide", "remove star", "unmark", "clear star"}:
             return "UNSTAR"
         if low in {"star", "start", "star slide", "star this", "star this slide", "star here", "mark slide", "mark this", "highlight slide"}:
@@ -1459,18 +1539,54 @@ class VoiceStickyNoteManager:
         self._is_compact = False
         self._saved_geometry = None
         self._pending_qa_capture = False
-        os.makedirs(str(RUNTIME_DIR / "results"), exist_ok=True)
-        os.makedirs(SNAPSHOT_DIR, exist_ok=True)
+        self._timeline_seq = 0
+        self._timeline_events: list[dict] = []
+
+        try:
+            os.makedirs(str(RUNTIME_DIR / "results"), exist_ok=True)
+            os.makedirs(SNAPSHOT_DIR, exist_ok=True)
+        except Exception as e:
+            self._notify_error("Directory Setup Failed", f"Could not create session directories:\n{e}")
 
         self._build_window_hidden()
 
         if HAS_WHISPER_AI:
             threading.Thread(target=self._init_whisper_ai, daemon=True).start()
 
+    def _notify_error(self, title: str, message: str, status_msg: str | None = None):
+        print(f"[ERROR] {title}: {message}")
+        self._set_status_safe(status_msg or f"⚠️ {title}", "#DC2626")
+        try:
+            messagebox.showerror(title, message, parent=self.root)
+        except Exception:
+            pass
+
+    def _next_seq(self) -> int:
+        self._timeline_seq += 1
+        return self._timeline_seq
+
+    def _append_timeline_event(self, kind: str, slide_num: int, timestamp: str, text: str, path: str = ""):
+        self._timeline_events.append({
+            "kind": kind,
+            "slide_number": int(max(1, slide_num)),
+            "timestamp": timestamp or time.strftime("%H:%M:%S"),
+            "seq": self._next_seq(),
+            "text": text,
+            "path": path,
+        })
+
+    def _refresh_open_qa_modal_if_visible(self):
+        if self.qa_modal is not None and self.qa_modal.winfo_exists():
+            try:
+                self.open_saved_questions_dialog(show_log_behind=False)
+            except Exception as e:
+                self._notify_error("Q&A Refresh Failed", f"Could not refresh saved questions window:\n{e}")
+
     def _init_whisper_ai(self):
         try:
             self.whisper_model = WhisperModel("base.en", device="cpu", compute_type="int8")
-        except Exception:
+        except Exception as e:
+            print(f"[WARN] Whisper AI init skipped: {e}")
             self.whisper_model = None
 
     def _ensure_transcription_worker(self):
@@ -1488,6 +1604,8 @@ class VoiceStickyNoteManager:
             audio_data, s_num, deck, s_title, stamp, cb = item
             try:
                 self._process_in_memory_audio(audio_data, s_num, deck, s_title, stamp, cb)
+            except Exception as e:
+                self._notify_error("Audio Processing Failed", f"Error processing speech segment:\n{e}")
             finally:
                 self._audio_queue.task_done()
 
@@ -1509,6 +1627,7 @@ class VoiceStickyNoteManager:
 
     def log_bookmark_event(self, text_msg: str, slide_num: int):
         stamp = time.strftime("%H:%M:%S")
+        self._append_timeline_event("bookmark", slide_num, stamp, text_msg)
         if self.notes_text_widget is not None and self.notes_text_widget.winfo_exists():
             if self.notes_text_widget.get("1.0", tk.END).strip():
                 self.notes_text_widget.insert(tk.END, "\n\n")
@@ -1692,11 +1811,13 @@ class VoiceStickyNoteManager:
         if not qa_item:
             return False
 
+        self._append_timeline_event("qa", target_s, stamp, qa_item.question_text)
+
         try:
             with open(VOICE_NOTES_FILE, "a", encoding="utf-8") as f:
                 f.write(f"[{stamp} | Slide {target_s} | PARKED Q&A] {qa_item.question_text}\n")
-        except Exception:
-            pass
+        except Exception as e:
+            self._notify_error("Voice Notes Write Failed", f"Could not append Q&A to voice notes file:\n{e}")
 
         if self.notes_text_widget is not None and self.notes_text_widget.winfo_exists():
             if self.notes_text_widget.get("1.0", tk.END).strip():
@@ -1706,6 +1827,7 @@ class VoiceStickyNoteManager:
             self.notes_text_widget.insert(tk.END, " " + qa_item.question_text)
             self.notes_text_widget.see(tk.END)
 
+        self._refresh_open_qa_modal_if_visible()
         self._set_status_safe(f"📌 Parked Q&A on Slide #{target_s} [{stamp}] (Say 'Show questions' anytime)", "#6D28D9")
         return True
 
@@ -1759,21 +1881,25 @@ class VoiceStickyNoteManager:
 
         if needs_toggle:
             if updated.starred:
+                msg = f"Marked Slide #{target_s} as important."
+                self._append_timeline_event("star", target_s, stamp, msg)
                 if self.notes_text_widget is not None and self.notes_text_widget.winfo_exists():
                     if self.notes_text_widget.get("1.0", tk.END).strip():
                         self.notes_text_widget.insert(tk.END, "\n\n")
                     self.notes_text_widget.insert(tk.END, f"[{stamp} • Slide {target_s}] ", "header_tag")
                     self.notes_text_widget.insert(tk.END, " ⭐ STARRED ", "star_tag")
-                    self.notes_text_widget.insert(tk.END, f" Marked Slide #{target_s} as important.")
+                    self.notes_text_widget.insert(tk.END, " " + msg)
                     self.notes_text_widget.see(tk.END)
                 self._set_status_safe(f"⭐ Starred Slide #{target_s} & captured slide image", "#B91C1C")
             else:
+                msg = f"Unstarred Slide #{target_s}."
+                self._append_timeline_event("unstar", target_s, stamp, msg)
                 if self.notes_text_widget is not None and self.notes_text_widget.winfo_exists():
                     if self.notes_text_widget.get("1.0", tk.END).strip():
                         self.notes_text_widget.insert(tk.END, "\n\n")
                     self.notes_text_widget.insert(tk.END, f"[{stamp} • Slide {target_s}] ", "header_tag")
                     self.notes_text_widget.insert(tk.END, " ☆ UNSTARRED ", "cmd_tag")
-                    self.notes_text_widget.insert(tk.END, f" Unstarred Slide #{target_s}.")
+                    self.notes_text_widget.insert(tk.END, " " + msg)
                     self.notes_text_widget.see(tk.END)
                 self._set_status_safe(f"Unstarred Slide #{target_s}", "#475569")
 
@@ -1805,33 +1931,86 @@ class VoiceStickyNoteManager:
                 tw.geometry(f"{self.DEFAULT_W}x{self.DEFAULT_H}+{tw.winfo_x()}+{tw.winfo_y()}")
             self._is_compact = False
 
+    def _get_ordered_session_stream(self, starred_only=False) -> list[dict]:
+        """Returns session items strictly in chronological order (oldest at top -> newest going down)."""
+        starred_slides_map = {s.slide_number: s for s in self.kb.get_starred_slides()}
+        bookmarked_set = set(self.slide_tracker.bookmark_queue)
+
+        if self._timeline_events:
+            ordered = sorted(self._timeline_events, key=lambda e: (e["timestamp"], e["seq"]))
+            result = []
+            slide_snaps = {}
+            for rec in self.kb.get_all_slides_sorted():
+                slide_snaps[rec.slide_number] = list(rec.snapshots)
+            used_snap_ids = set()
+
+            for ev in ordered:
+                s_num = ev["slide_number"]
+                is_slide_starred = s_num in starred_slides_map
+                is_slide_bookmarked = s_num in bookmarked_set
+                enriched = dict(ev)
+                enriched["slide_starred"] = is_slide_starred
+                enriched["slide_bookmarked"] = is_slide_bookmarked
+                if starred_only and not is_slide_starred:
+                    continue
+                result.append(enriched)
+                if ev["kind"] == "star":
+                    for sp in slide_snaps.get(s_num, []):
+                        sid = sp.get("id") or sp.get("path")
+                        if sid not in used_snap_ids and sp.get("timestamp") == ev["timestamp"]:
+                            used_snap_ids.add(sid)
+                            result.append({
+                                "kind": "snapshot",
+                                "slide_number": s_num,
+                                "timestamp": sp.get("timestamp") or ev["timestamp"],
+                                "seq": ev["seq"] + 0.5,
+                                "text": sp.get("caption", f"Starred Slide #{s_num} picture"),
+                                "path": sp.get("path", ""),
+                                "slide_starred": is_slide_starred,
+                                "slide_bookmarked": is_slide_bookmarked,
+                            })
+            return result
+
+        fallback = []
+        for ev in self.kb.get_session_timeline_chronological(starred_only=starred_only):
+            s_num = ev["slide_number"]
+            item = dict(ev)
+            item["slide_starred"] = s_num in starred_slides_map
+            item["slide_bookmarked"] = s_num in bookmarked_set
+            fallback.append(item)
+        fallback.sort(key=lambda e: (e["timestamp"], e.get("order", 0), e["slide_number"]))
+        return fallback
+
     def _sync_notes_from_kb(self):
         if self.notes_text_widget is None or not self.notes_text_widget.winfo_exists():
             return
         self.notes_text_widget.delete("1.0", tk.END)
         first = True
-        for rec in self.kb.get_all_slides_sorted():
-            if rec.starred:
-                if not first:
-                    self.notes_text_widget.insert(tk.END, "\n\n")
-                first = False
-                t_part = rec.starred_at or time.strftime("%H:%M:%S")
-                self.notes_text_widget.insert(tk.END, f"[{t_part} • Slide {rec.slide_number}] ", "header_tag")
+        for ev in self._get_ordered_session_stream(starred_only=False):
+            if ev["kind"] == "snapshot" and ev["text"].startswith("Starred Slide #"):
+                continue
+            if not first:
+                self.notes_text_widget.insert(tk.END, "\n\n")
+            first = False
+            s_num = ev["slide_number"]
+            self.notes_text_widget.insert(tk.END, f"[{ev['timestamp']} • Slide {s_num}] ", "header_tag")
+            if ev["kind"] == "star":
                 self.notes_text_widget.insert(tk.END, " ⭐ STARRED ", "star_tag")
-                self.notes_text_widget.insert(tk.END, f" Marked Slide #{rec.slide_number} as important.")
-            for ev in TraceableSlideKnowledgeBase.get_chronological_items_for_slide(rec):
-                if not first:
-                    self.notes_text_widget.insert(tk.END, "\n\n")
-                first = False
-                self.notes_text_widget.insert(tk.END, f"[{ev['timestamp']} • Slide {rec.slide_number}] ", "header_tag")
-                if ev["kind"] == "speech":
-                    self.notes_text_widget.insert(tk.END, ev["text"])
-                elif ev["kind"] == "qa":
-                    self.notes_text_widget.insert(tk.END, " 📌 PARKED Q&A ", "qa_tag")
-                    self.notes_text_widget.insert(tk.END, " " + ev["text"])
-                elif ev["kind"] == "snapshot":
-                    self.notes_text_widget.insert(tk.END, " 📸 IMAGE ", "imp_tag")
-                    self.notes_text_widget.insert(tk.END, " " + ev["caption"])
+                self.notes_text_widget.insert(tk.END, " " + ev["text"])
+            elif ev["kind"] == "unstar":
+                self.notes_text_widget.insert(tk.END, " ☆ UNSTARRED ", "cmd_tag")
+                self.notes_text_widget.insert(tk.END, " " + ev["text"])
+            elif ev["kind"] == "bookmark":
+                self.notes_text_widget.insert(tk.END, " 📌 PIN QUEUE ", "cmd_tag")
+                self.notes_text_widget.insert(tk.END, " " + ev["text"])
+            elif ev["kind"] == "speech":
+                self.notes_text_widget.insert(tk.END, ev["text"])
+            elif ev["kind"] == "qa":
+                self.notes_text_widget.insert(tk.END, " 📌 PARKED Q&A ", "qa_tag")
+                self.notes_text_widget.insert(tk.END, " " + ev["text"])
+            elif ev["kind"] == "snapshot":
+                self.notes_text_widget.insert(tk.END, " 📸 IMAGE ", "imp_tag")
+                self.notes_text_widget.insert(tk.END, " " + ev["text"])
         self.notes_text_widget.see(tk.END)
 
     def _build_window_hidden(self):
@@ -2124,8 +2303,11 @@ class VoiceStickyNoteManager:
 
     def _clear_notes(self):
         self.kb.clear_all_slides()
+        self._timeline_events.clear()
+        self._timeline_seq = 0
         if self.notes_text_widget is not None and self.notes_text_widget.winfo_exists():
             self.notes_text_widget.delete("1.0", tk.END)
+        self._refresh_open_qa_modal_if_visible()
 
     def _refresh_action_chips(self):
         if self.pred_chips_frame is None or not self.pred_chips_frame.winfo_exists():
@@ -2186,12 +2368,13 @@ class VoiceStickyNoteManager:
             bbox=bbox,
             timestamp=stamp,
         )
+        self._append_timeline_event("snapshot", int(slide_num), stamp, text, path=abs_snap)
 
         try:
             with open(VOICE_NOTES_FILE, "a", encoding="utf-8") as f:
                 f.write(f"[{stamp} | {slide_label} | SNAPSHOT] {text} -> {abs_snap}\n")
-        except Exception:
-            pass
+        except Exception as e:
+            self._notify_error("Voice Notes Write Failed", f"Could not write ink snapshot entry:\n{e}")
 
         if self.notes_text_widget is not None and self.notes_text_widget.winfo_exists():
             if self.notes_text_widget.get("1.0", tk.END).strip():
@@ -2256,6 +2439,7 @@ class VoiceStickyNoteManager:
             self._set_status_safe(f"🎯 Jumped to Slide {jump_target}! (Mic still ON)", "#136DEC")
 
             stamp = time_override or time.strftime("%H:%M:%S")
+            self._append_timeline_event("jump", jump_target, stamp, f"Jumped to Slide {jump_target}")
             if self.notes_text_widget is not None and self.notes_text_widget.winfo_exists():
                 if self.notes_text_widget.get("1.0", tk.END).strip():
                     self.notes_text_widget.insert(tk.END, "\n")
@@ -2294,15 +2478,17 @@ class VoiceStickyNoteManager:
             self.toggle_star_current_slide(slide_override=target_s, force_false=True, show_window=show_window)
             return True
 
-        self.kb.record_spoken_segment(target_s, text, timestamp=stamp)
+        seg = self.kb.record_spoken_segment(target_s, text, timestamp=stamp)
+        clean_line = seg.clean_text if seg else text
+        self._append_timeline_event("speech", target_s, stamp, clean_line)
         abs_snap = os.path.abspath(snapshot_path) if snapshot_path else None
 
         try:
             with open(VOICE_NOTES_FILE, "a", encoding="utf-8") as f:
                 snap_suffix = f" [Snapshot: {abs_snap}]" if abs_snap else ""
-                f.write(f"[{stamp} | {slide_label}] {text}{snap_suffix}\n")
-        except Exception:
-            pass
+                f.write(f"[{stamp} | {slide_label}] {clean_line}{snap_suffix}\n")
+        except Exception as e:
+            self._notify_error("Voice Notes Write Failed", f"Could not append spoken note:\n{e}")
 
         if show_window:
             self._show_window()
@@ -2310,7 +2496,7 @@ class VoiceStickyNoteManager:
             if self.notes_text_widget.get("1.0", tk.END).strip():
                 self.notes_text_widget.insert(tk.END, "\n\n")
             self.notes_text_widget.insert(tk.END, f"[{stamp} • {slide_label}] ", "header_tag")
-            self.notes_text_widget.insert(tk.END, text)
+            self.notes_text_widget.insert(tk.END, clean_line)
             if abs_snap:
                 self.notes_text_widget.insert(tk.END, f" [📸 {os.path.basename(abs_snap)}]", "cmd_tag")
             self.notes_text_widget.see(tk.END)
@@ -2318,103 +2504,92 @@ class VoiceStickyNoteManager:
         return False
 
     def _build_formatted_markdown_and_html(self, starred_only=False):
-        all_slides = self.kb.get_all_slides_sorted()
-        if not self.kb.has_any_content():
+        if not self.kb.has_any_content() and not self._timeline_events:
             return "", ""
 
         deck_name = self.kb.deck_title or "WAVE Presentation"
         date_str = time.strftime("%Y-%m-%d %H:%M")
-        md_content = self.kb.build_traceable_review_markdown(starred_only=starred_only)
+        stream = self._get_ordered_session_stream(starred_only=starred_only)
 
-        parked_all = self.kb.get_all_parked_qa()
-        qa_section_html = ""
-        if parked_all:
-            qa_rows = "".join(
-                f'<li style="margin-bottom:6px; font-size:14px; color:#1E293B;">'
-                f'<span style="font-family:Consolas,monospace; font-size:12px; color:#64748B;">[{html_mod.escape(q.timestamp)}]</span> '
-                f'<strong>Slide {q.slide_number}</strong>: '
-                f'{html_mod.escape(q.question_text)}</li>'
-                for q in parked_all
-            )
-            qa_section_html = f"""
-            <div style="background:#F5F3FF; border:1px solid #C4B5FD; border-radius:8px; padding:16px 20px; margin-bottom:20px;">
-                <div style="font-size:15px; font-weight:700; color:#5B21B6; margin-bottom:8px;">📌 Q&A Parking Lot (Chronological)</div>
-                <ul style="margin:0; padding-left:20px;">{qa_rows}</ul>
-            </div>
-            """
+        md_lines = [
+            f"# {deck_name} — Chronological Session Log",
+            f"**Session:** `{self.kb.session_id}` • **Generated:** {date_str}",
+            "",
+        ]
+        html_blocks = []
 
-        cards_html = []
-        for rec in all_slides:
-            if starred_only and not rec.starred:
-                continue
-            border_col = "#DC2626" if rec.starred else "#136DEC"
-            star_time_txt = f" at {html_mod.escape(rec.starred_at)}" if (rec.starred and rec.starred_at) else ""
-            star_badge = (
-                f'<span style="background:#FEE2E2; color:#991B1B; padding:3px 9px; border-radius:4px; '
-                f'margin-right:8px; font-size:11px; font-weight:700;">⭐ Important{star_time_txt}</span>'
-                if rec.starred else ""
-            )
+        for ev in stream:
+            kind = ev["kind"]
+            s_num = ev["slide_number"]
+            ts = ev["timestamp"]
+            txt = ev["text"]
+            is_starred = bool(ev.get("slide_starred"))
+            is_bookmarked = bool(ev.get("slide_bookmarked"))
 
-            starred_spoken_box = ""
-            if rec.starred:
-                spoken_items = "".join(
-                    f'<li style="margin-bottom:4px; color:#7F1D1D;"><code>[{html_mod.escape(s.timestamp)}]</code> {html_mod.escape(s.clean_text)}</li>'
-                    for s in rec.segments
-                ) or '<li style="color:#991B1B;">(No spoken lines recorded on this starred slide yet.)</li>'
-                starred_spoken_box = f"""
-                <div style="background:#FEF2F2; border:1px solid #FECACA; border-radius:6px; padding:10px 14px; margin-bottom:12px;">
-                    <div style="font-size:12px; font-weight:700; color:#991B1B; margin-bottom:6px;">⭐ What You Talked About on Starred Slide {rec.slide_number}:</div>
-                    <ul style="margin:0; padding-left:18px; font-size:13px;">{spoken_items}</ul>
+            badges_md = []
+            badges_html = []
+            if is_starred or kind == "star":
+                badges_md.append("⭐ STARRED")
+                badges_html.append('<span style="background:#FEE2E2; color:#991B1B; border:1px solid #FCA5A5; padding:2px 8px; border-radius:4px; font-size:11px; font-weight:700; margin-left:6px;">⭐ STARRED IMPORTANT</span>')
+            if is_bookmarked or kind == "bookmark":
+                badges_md.append("📌 PINNED")
+                badges_html.append('<span style="background:#DBEAFE; color:#1E40AF; border:1px solid #93C5FD; padding:2px 8px; border-radius:4px; font-size:11px; font-weight:700; margin-left:6px;">📌 BOOKMARKED</span>')
+            if kind == "qa":
+                badges_md.append("📌 PARKED Q&A")
+                badges_html.append('<span style="background:#EDE9FE; color:#5B21B6; border:1px solid #C4B5FD; padding:2px 8px; border-radius:4px; font-size:11px; font-weight:700; margin-left:6px;">❓ AUDIENCE Q&A</span>')
+
+            badge_md_str = f" [{' | '.join(badges_md)}]" if badges_md else ""
+            badge_html_str = "".join(badges_html)
+
+            if kind == "qa":
+                card_bg = "#F5F3FF"
+                border_col = "#7C3AED"
+                md_lines.append(f"- `[{ts}]` **Slide {s_num}**{badge_md_str}: **{txt}**")
+            elif kind == "star":
+                card_bg = "#FEF2F2"
+                border_col = "#DC2626"
+                md_lines.append(f"- `[{ts}]` **Slide {s_num}**{badge_md_str}: ⭐ **{txt}**")
+            elif kind == "bookmark":
+                card_bg = "#EFF6FF"
+                border_col = "#2563EB"
+                md_lines.append(f"- `[{ts}]` **Slide {s_num}**{badge_md_str}: 📌 {txt}")
+            elif kind == "snapshot":
+                card_bg = "#F0FDF4" if not is_starred else "#FEF2F2"
+                border_col = "#DC2626" if is_starred else "#16A34A"
+                p_str = ev.get("path", "")
+                file_note = f" (`{Path(p_str).name}`)" if p_str else ""
+                md_lines.append(f"- `[{ts}]` **Slide {s_num}**{badge_md_str}: 📸 {txt}{file_note}")
+            else:
+                card_bg = "#FFFBEB" if is_starred else ("#F0F9FF" if is_bookmarked else "#FFFFFF")
+                border_col = "#DC2626" if is_starred else ("#2563EB" if is_bookmarked else "#CBD5E1")
+                md_lines.append(f"- `[{ts}]` **Slide {s_num}**{badge_md_str}: {txt}")
+
+            img_html = ""
+            p_str = ev.get("path", "")
+            if kind == "snapshot" and p_str and os.path.exists(p_str):
+                img_uri = "file:///" + p_str.replace("\\", "/")
+                img_html = f'<div style="margin-top:8px;"><img src="{img_uri}" alt="Slide Snapshot" style="max-width:100%; border-radius:6px; border:1px solid #CBD5E1;"></div>'
+
+            html_blocks.append(f"""
+            <div style="background:{card_bg}; border-left:5px solid {border_col}; border-top:1px solid #E2E8F0; border-right:1px solid #E2E8F0; border-bottom:1px solid #E2E8F0; border-radius:8px; padding:12px 16px; margin-bottom:12px;">
+                <div style="font-size:12px; font-weight:700; color:#1E3A8A; margin-bottom:4px;">
+                    <span style="font-family:Consolas,monospace; background:#E2E8F0; color:#0F172A; padding:2px 6px; border-radius:4px;">{html_mod.escape(ts)}</span>
+                    <span style="margin-left:8px;">Slide #{s_num}</span>
+                    {badge_html_str}
                 </div>
-                """
-
-            timeline_blocks = []
-            for ev in TraceableSlideKnowledgeBase.get_chronological_items_for_slide(rec):
-                ts_esc = html_mod.escape(ev["timestamp"])
-                if ev["kind"] == "speech":
-                    timeline_blocks.append(
-                        f'<div style="margin-bottom:8px; font-size:14px; color:#334155;">'
-                        f'<span style="font-family:Consolas,monospace; font-size:12px; background:#F1F5F9; padding:2px 6px; border-radius:4px; color:#0F172A;">{ts_esc}</span> '
-                        f'{html_mod.escape(ev["text"])}</div>'
-                    )
-                elif ev["kind"] == "qa":
-                    timeline_blocks.append(
-                        f'<div style="background:#F5F3FF; border-left:3px solid #7C3AED; padding:8px 12px; border-radius:4px; margin-bottom:8px; font-size:13px; color:#1E293B;">'
-                        f'<code>[{ts_esc}]</code> <strong style="color:#5B21B6;">📌 PARKED Q&A:</strong> {html_mod.escape(ev["text"])}</div>'
-                    )
-                elif ev["kind"] == "snapshot":
-                    p_str = ev.get("path", "")
-                    img_tag = ""
-                    if p_str and os.path.exists(p_str):
-                        img_uri = "file:///" + p_str.replace("\\", "/")
-                        img_tag = f'<img src="{img_uri}" alt="Slide Image" style="max-width:100%; border-radius:6px; border:1px solid #CBD5E1; margin-top:6px;">'
-                    timeline_blocks.append(
-                        f'<div style="margin-bottom:12px;">'
-                        f'<div style="font-size:12px; color:#475569;">'
-                        f'<code>[{ts_esc}]</code> <strong>📸 Image:</strong> {html_mod.escape(ev["caption"])}</div>'
-                        f'{img_tag}</div>'
-                    )
-
-            cards_html.append(f"""
-            <div style="border-left:5px solid {border_col}; background:#FFFFFF; padding:18px 22px; margin-bottom:18px; border-radius:8px; box-shadow:0 1px 4px rgba(15,23,42,0.08);">
-                <div style="font-size:16px; font-weight:700; color:#0F172A; margin-bottom:12px; display:flex; align-items:center; flex-wrap:wrap;">
-                    <span style="margin-right:10px;">Slide {rec.slide_number}</span>
-                    {star_badge}
-                </div>
-                {starred_spoken_box}
-                <div style="font-size:12px; font-weight:700; color:#475569; text-transform:uppercase; letter-spacing:0.4px; margin-bottom:8px;">Chronological Session Log</div>
-                <div>{''.join(timeline_blocks) if timeline_blocks else '<div style="color:#94A3B8; font-size:13px;">No items recorded on this slide.</div>'}</div>
+                <div style="font-size:14px; color:#0F172A; line-height:1.45;">{html_mod.escape(txt)}</div>
+                {img_html}
             </div>
             """)
 
+        md_content = "\n".join(md_lines).strip()
         html_doc = f"""<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>{html_mod.escape(deck_name)} — Session Log</title></head>
-<body style="font-family:'Segoe UI',Arial,sans-serif; background:#F8FAFC; padding:32px; max-width:860px; margin:auto;">
-    <h1 style="color:#0F172A; margin-bottom:4px; font-size:24px;">📑 {html_mod.escape(deck_name)}</h1>
-    <p style="color:#64748B; margin-top:0; font-size:14px;">Chronological Slide Log, Starred Slides & Q&A Parking Lot • {html_mod.escape(date_str)}</p>
-    <hr style="border:none; border-top:1px solid #E2E8F0; margin:24px 0;">
-    {qa_section_html}
-    {''.join(cards_html)}
+<html><head><meta charset="utf-8"><title>{html_mod.escape(deck_name)} — Chronological Log</title></head>
+<body style="font-family:'Segoe UI',Arial,sans-serif; background:#F8FAFC; padding:28px; max-width:860px; margin:auto;">
+    <h1 style="color:#0F172A; margin-bottom:4px; font-size:22px;">📑 {html_mod.escape(deck_name)}</h1>
+    <p style="color:#64748B; margin-top:0; font-size:13px;">Strictly Chronological Timeline (Oldest Top → Newest Bottom) • {html_mod.escape(date_str)}</p>
+    <hr style="border:none; border-top:1px solid #E2E8F0; margin:18px 0;">
+    {''.join(html_blocks) if html_blocks else '<p style="color:#64748B;">No items in timeline.</p>'}
 </body></html>"""
 
         try:
@@ -2423,127 +2598,210 @@ class VoiceStickyNoteManager:
             with open(SHARED_HANDOUT_HTML, "w", encoding="utf-8") as f:
                 f.write(html_doc)
         except Exception as e:
-            print(f"[WARN] Export file write skipped: {e}")
+            self._notify_error("Handout File Write Failed", f"Could not write shared handout files:\n{e}")
 
         return md_content, html_doc
 
+    @staticmethod
+    def _load_pdf_font(size: int, bold: bool = False):
+        candidates = []
+        if os.name == "nt":
+            win_fonts = Path(os.environ.get("WINDIR", "C:\\Windows")) / "Fonts"
+            if bold:
+                candidates.extend([win_fonts / "segoeuib.ttf", win_fonts / "arialbd.ttf"])
+            candidates.extend([win_fonts / "segoeui.ttf", win_fonts / "arial.ttf"])
+        for fp in candidates:
+            if fp.exists():
+                try:
+                    return ImageFont.truetype(str(fp), size=size)
+                except Exception:
+                    pass
+        return ImageFont.load_default()
+
+    @staticmethod
+    def _wrap_text_for_width(draw, text: str, font, max_w: int) -> list[str]:
+        words = (text or "").split()
+        if not words:
+            return [""]
+        lines = []
+        curr = words[0]
+        for w in words[1:]:
+            test = f"{curr} {w}"
+            bbox = draw.textbbox((0, 0), test, font=font)
+            if (bbox[2] - bbox[0]) <= max_w:
+                curr = test
+            else:
+                lines.append(curr)
+                curr = w
+        lines.append(curr)
+        return lines
+
     def _export_pdf_handout(self, pdf_path: str, starred_only: bool = False):
-        pages: list[Image.Image] = []
-        page_w, page_h = 1240, 1754
-        margin = 64
+        try:
+            pages: list[Image.Image] = []
+            page_w, page_h = 1240, 1754
+            margin = 64
+            content_w = page_w - 2 * margin
 
-        def _new_page():
-            img = Image.new("RGB", (page_w, page_h), "#F8FAFC")
-            draw = ImageDraw.Draw(img)
-            draw.rectangle([0, 0, page_w, 90], fill="#0F172A")
-            draw.text((margin, 32), f"WAVE Session Log — {self.kb.deck_title}", fill="#FFFFFF")
-            return img, draw, 118
+            title_font = self._load_pdf_font(26, bold=True)
+            sub_font = self._load_pdf_font(16, bold=False)
+            meta_font = self._load_pdf_font(16, bold=True)
+            body_font = self._load_pdf_font(20, bold=False)
+            body_bold_font = self._load_pdf_font(20, bold=True)
 
-        img, draw, y = _new_page()
+            def _new_page(is_first=False):
+                img = Image.new("RGB", (page_w, page_h), "#F8FAFC")
+                draw = ImageDraw.Draw(img)
+                draw.rectangle([0, 0, page_w, 108], fill="#0F172A")
+                draw.text((margin, 36), f"WAVE Session Log — {self.kb.deck_title}", fill="#FFFFFF", font=title_font)
+                y_pos = 136
+                if is_first:
+                    draw.text(
+                        (margin, y_pos),
+                        f"Session: {self.kb.session_id}  •  Oldest (Top) to Newest (Bottom)",
+                        fill="#475569",
+                        font=sub_font,
+                    )
+                    y_pos += 40
+                return img, draw, y_pos
 
-        def _ensure_space(needed_h: int):
-            nonlocal img, draw, y
-            if y + needed_h > page_h - margin:
-                pages.append(img)
-                img, draw, y = _new_page()
+            img, draw, y = _new_page(is_first=True)
 
-        for rec in self.kb.get_all_slides_sorted():
-            if starred_only and not rec.starred:
-                continue
-            _ensure_space(120)
-            tag = f"Slide {rec.slide_number}" + ("  [STARRED]" if rec.starred else "")
-            draw.text((margin, y), tag, fill="#DC2626" if rec.starred else "#136DEC")
-            y += 28
+            def _ensure_space(needed_h: int):
+                nonlocal img, draw, y
+                if y + needed_h > page_h - margin:
+                    pages.append(img)
+                    img, draw, y = _new_page(is_first=False)
 
-            for ev in TraceableSlideKnowledgeBase.get_chronological_items_for_slide(rec):
-                if ev["kind"] == "speech":
-                    _ensure_space(34)
-                    draw.text((margin + 12, y), f"[{ev['timestamp']}] {ev['text']}", fill="#1E293B")
-                    y += 26
-                elif ev["kind"] == "qa":
-                    _ensure_space(34)
-                    draw.text((margin + 12, y), f"[{ev['timestamp']}] PARKED Q&A: {ev['text']}", fill="#5B21B6")
-                    y += 26
-                elif ev["kind"] == "snapshot":
-                    _ensure_space(34)
-                    draw.text((margin + 12, y), f"[{ev['timestamp']}] {ev['caption']}", fill="#15803D")
-                    y += 24
-                    p_str = ev.get("path", "")
-                    if p_str and os.path.exists(p_str):
-                        try:
-                            snap_img = Image.open(p_str).convert("RGB")
-                            max_w = page_w - 2 * margin - 24
-                            max_h = 420
-                            snap_img.thumbnail((max_w, max_h), Image.Resampling.LANCZOS)
-                            _ensure_space(snap_img.height + 18)
-                            img.paste(snap_img, (margin + 12, y))
-                            y += snap_img.height + 16
-                        except Exception:
-                            pass
-            y += 18
+            for ev in self._get_ordered_session_stream(starred_only=starred_only):
+                kind = ev["kind"]
+                s_num = ev["slide_number"]
+                ts = ev["timestamp"]
+                txt = ev["text"]
+                is_starred = bool(ev.get("slide_starred"))
+                is_bookmarked = bool(ev.get("slide_bookmarked"))
 
-        pages.append(img)
-        first_page, rest_pages = pages[0], pages[1:]
-        first_page.save(pdf_path, "PDF", resolution=150.0, save_all=True, append_images=rest_pages)
+                tags = []
+                if kind == "star" or is_starred:
+                    tags.append("[STARRED IMPORTANT]")
+                if kind == "bookmark" or is_bookmarked:
+                    tags.append("[BOOKMARKED]")
+                if kind == "qa":
+                    tags.append("[AUDIENCE Q&A]")
+                elif kind == "snapshot":
+                    tags.append("[IMAGE]")
+                elif kind == "unstar":
+                    tags.append("[UNSTARRED]")
+
+                tag_str = ("  " + " ".join(tags)) if tags else ""
+                header_txt = f"[{ts} • Slide #{s_num}]{tag_str}"
+
+                if kind == "qa":
+                    box_bg = "#F5F3FF"
+                    accent = "#5B21B6"
+                    used_body_font = body_bold_font
+                elif kind == "star" or is_starred:
+                    box_bg = "#FEF2F2"
+                    accent = "#B91C1C"
+                    used_body_font = body_bold_font
+                elif kind == "bookmark" or is_bookmarked:
+                    box_bg = "#EFF6FF"
+                    accent = "#1E40AF"
+                    used_body_font = body_font
+                elif kind == "snapshot":
+                    box_bg = "#F0FDF4"
+                    accent = "#15803D"
+                    used_body_font = body_font
+                else:
+                    box_bg = "#FFFFFF"
+                    accent = "#136DEC"
+                    used_body_font = body_font
+
+                wrapped_lines = self._wrap_text_for_width(draw, txt, used_body_font, content_w - 36)
+                line_h = 28
+                card_h = 44 + len(wrapped_lines) * line_h + 14
+
+                _ensure_space(card_h + 14)
+                draw.rectangle([margin, y, page_w - margin, y + card_h], fill=box_bg, outline="#CBD5E1", width=2)
+                draw.rectangle([margin, y, margin + 8, y + card_h], fill=accent)
+                draw.text((margin + 18, y + 10), header_txt, fill=accent, font=meta_font)
+
+                ty = y + 40
+                for ln in wrapped_lines:
+                    draw.text((margin + 18, ty), ln, fill="#0F172A", font=used_body_font)
+                    ty += line_h
+
+                y += card_h + 14
+
+                p_str = ev.get("path", "")
+                if kind == "snapshot" and p_str and os.path.exists(p_str):
+                    try:
+                        snap_img = Image.open(p_str).convert("RGB")
+                        max_w = content_w - 24
+                        max_h = 520
+                        snap_img.thumbnail((max_w, max_h), Image.Resampling.LANCZOS)
+                        _ensure_space(snap_img.height + 22)
+                        img.paste(snap_img, (margin + 12, y))
+                        y += snap_img.height + 20
+                    except Exception as img_err:
+                        print(f"[WARN] Could not paste snapshot into PDF: {img_err}")
+
+            pages.append(img)
+            out_path = Path(pdf_path)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            first_page, rest_pages = pages[0], pages[1:]
+            first_page.save(str(out_path), "PDF", resolution=150.0, save_all=True, append_images=rest_pages)
+        except Exception as e:
+            self._notify_error("PDF Export Failed", f"Could not export PDF handout:\n{e}")
 
     def _render_formatted_preview(self, text_widget, starred_only=False):
         self._build_formatted_markdown_and_html(starred_only=starred_only)
-        all_slides = self.kb.get_all_slides_sorted()
-        parked_all = self.kb.get_all_parked_qa()
+        stream = self._get_ordered_session_stream(starred_only=starred_only)
 
         text_widget.configure(state="normal")
         text_widget.delete("1.0", tk.END)
 
         text_widget.insert(tk.END, f"{self.kb.deck_title}\n", "doc_title")
-        text_widget.insert(tk.END, f"Session: {self.kb.session_id}\n\n", "doc_sub")
-
-        if parked_all:
-            text_widget.insert(tk.END, "📌 Q&A Parking Lot (Chronological):\n", "qa_head")
-            for q in parked_all:
-                text_widget.insert(tk.END, f"  • [{q.timestamp}] Slide {q.slide_number}: {q.question_text}\n", "bullet_txt")
-            text_widget.insert(tk.END, "\n")
+        text_widget.insert(tk.END, f"Session: {self.kb.session_id} • Oldest (Top) → Newest (Bottom)\n\n", "doc_sub")
 
         shown_any = False
-        for rec in all_slides:
-            if starred_only and not rec.starred:
-                continue
+        for ev in stream:
             shown_any = True
-            header_line = f"Slide {rec.slide_number}"
-            if rec.starred:
-                t_part = f" @ {rec.starred_at}" if rec.starred_at else ""
-                header_line += f"  [⭐ Important{t_part}]"
-            text_widget.insert(tk.END, header_line + "\n", "slide_head" if not rec.starred else "star_head")
+            kind = ev["kind"]
+            s_num = ev["slide_number"]
+            ts = ev["timestamp"]
+            txt = ev["text"]
+            is_starred = bool(ev.get("slide_starred"))
+            is_bookmarked = bool(ev.get("slide_bookmarked"))
 
-            if rec.starred and rec.segments:
-                text_widget.insert(tk.END, "  ⭐ Talked about on this slide:\n", "star_head")
-                for s in rec.segments:
-                    text_widget.insert(tk.END, f"    - [{s.timestamp}] {s.clean_text}\n", "log_txt")
+            text_widget.insert(tk.END, f"[{ts} • Slide #{s_num}] ", "time_tag")
 
-            timeline = TraceableSlideKnowledgeBase.get_chronological_items_for_slide(rec)
-            if timeline:
-                for ev in timeline:
-                    if ev["kind"] == "speech":
-                        text_widget.insert(tk.END, f"  [{ev['timestamp']}] ", "time_tag")
-                        text_widget.insert(tk.END, f"{ev['text']}\n", "log_txt")
-                    elif ev["kind"] == "qa":
-                        text_widget.insert(tk.END, f"  [{ev['timestamp']}] 📌 PARKED Q&A: {ev['text']}\n", "qa_head")
-                    elif ev["kind"] == "snapshot":
-                        text_widget.insert(
-                            tk.END,
-                            f"  [{ev['timestamp']}] 📸 {ev['caption']}\n",
-                            "snap_txt"
-                        )
-            else:
-                text_widget.insert(tk.END, "  (No items recorded on this slide)\n", "muted_txt")
-            text_widget.insert(tk.END, "\n")
+            if kind == "star" or is_starred:
+                text_widget.insert(tk.END, " ⭐ STARRED ", "star_head")
+                text_widget.insert(tk.END, " ")
+            if kind == "bookmark" or is_bookmarked:
+                text_widget.insert(tk.END, " 📌 PINNED ", "bm_head")
+                text_widget.insert(tk.END, " ")
+            if kind == "qa":
+                text_widget.insert(tk.END, " 📌 PARKED Q&A ", "qa_head")
+                text_widget.insert(tk.END, " ")
+            elif kind == "snapshot":
+                text_widget.insert(tk.END, " 📸 IMAGE ", "snap_txt")
+                text_widget.insert(tk.END, " ")
+            elif kind == "unstar":
+                text_widget.insert(tk.END, " ☆ UNSTARRED ", "muted_txt")
+                text_widget.insert(tk.END, " ")
+
+            body_tag = "qa_head" if kind == "qa" else ("star_head" if (kind == "star" or is_starred) else ("bm_head" if (kind == "bookmark" or is_bookmarked) else "log_txt"))
+            text_widget.insert(tk.END, f"{txt}\n\n", body_tag)
 
         if not shown_any:
-            text_widget.insert(tk.END, "No matching slides to display for this filter.\n", "muted_txt")
+            text_widget.insert(tk.END, "No matching items to display for this filter.\n", "muted_txt")
 
         text_widget.configure(state="disabled")
 
     def open_share_dialog(self, default_starred_only=False):
-        if not self.kb.has_any_content():
+        if not self.kb.has_any_content() and not self._timeline_events:
             messagebox.showinfo("WAVE Review & Share", "Record, star, park a question, or type slide notes first!")
             return
 
@@ -2584,9 +2842,10 @@ class VoiceStickyNoteManager:
         preview_box.pack(fill="both", expand=True, padx=20, pady=(0, 10))
         preview_box.tag_configure("doc_title", font=("Segoe UI", 12, "bold"), foreground="#0F172A")
         preview_box.tag_configure("doc_sub", font=("Segoe UI", 8), foreground="#64748B")
-        preview_box.tag_configure("qa_head", font=("Segoe UI", 9, "bold"), foreground="#5B21B6")
+        preview_box.tag_configure("qa_head", font=("Segoe UI", 9, "bold"), foreground="#5B21B6", background="#EDE9FE")
+        preview_box.tag_configure("bm_head", font=("Segoe UI", 9, "bold"), foreground="#1E40AF", background="#DBEAFE")
         preview_box.tag_configure("slide_head", font=("Segoe UI", 10, "bold"), foreground="#136DEC")
-        preview_box.tag_configure("star_head", font=("Segoe UI", 10, "bold"), foreground="#B91C1C", background="#FEE2E2")
+        preview_box.tag_configure("star_head", font=("Segoe UI", 9, "bold"), foreground="#B91C1C", background="#FEE2E2")
         preview_box.tag_configure("bullet_txt", font=("Segoe UI", 9, "bold"), foreground="#0F172A")
         preview_box.tag_configure("time_tag", font=("Consolas", 8, "bold"), foreground="#1E40AF")
         preview_box.tag_configure("log_txt", font=("Segoe UI", 9), foreground="#334155")
@@ -2603,16 +2862,21 @@ class VoiceStickyNoteManager:
         btn_row.pack(fill="x", padx=20)
 
         def _copy_summary():
-            md_txt, _ = self._build_formatted_markdown_and_html(starred_only=starred_only_var.get())
             try:
+                md_txt, _ = self._build_formatted_markdown_and_html(starred_only=starred_only_var.get())
                 self.root.clipboard_clear()
                 self.root.clipboard_append(md_txt)
                 banner_lbl.configure(text="✓ Copied to clipboard")
-            except Exception:
-                pass
+            except Exception as e:
+                self._notify_error("Clipboard Copy Failed", f"Could not copy summary to clipboard:\n{e}")
 
         def _save_html_or_md():
-            md_txt, html_txt = self._build_formatted_markdown_and_html(starred_only=starred_only_var.get())
+            try:
+                md_txt, html_txt = self._build_formatted_markdown_and_html(starred_only=starred_only_var.get())
+            except Exception as e:
+                self._notify_error("Export Prep Failed", f"Could not prepare session export:\n{e}")
+                return
+
             was_topmost = bool(self.note_win and self.note_win.winfo_exists() and self.note_win.attributes("-topmost"))
             if was_topmost:
                 self.note_win.attributes("-topmost", False)
@@ -2628,32 +2892,47 @@ class VoiceStickyNoteManager:
                     ],
                     initialfile="WAVE_Session_Log.html"
                 )
+            except Exception as e:
+                self._notify_error("Save Dialog Error", f"Could not open save dialog:\n{e}")
+                return
             finally:
-                modal.attributes("-topmost", True)
-                if was_topmost and self.note_win and self.note_win.winfo_exists():
-                    self.note_win.attributes("-topmost", True)
+                try:
+                    modal.attributes("-topmost", True)
+                    if was_topmost and self.note_win and self.note_win.winfo_exists():
+                        self.note_win.attributes("-topmost", True)
+                except Exception:
+                    pass
 
             if save_p:
-                low_p = save_p.lower()
-                if low_p.endswith(".pdf"):
-                    self._export_pdf_handout(save_p, starred_only=starred_only_var.get())
-                elif low_p.endswith(".md"):
-                    with open(save_p, "w", encoding="utf-8") as wf:
-                        wf.write(md_txt)
-                else:
-                    with open(save_p, "w", encoding="utf-8") as wf:
-                        wf.write(html_txt)
-                banner_lbl.configure(text=f"✓ Saved {os.path.basename(save_p)}")
+                try:
+                    low_p = save_p.lower()
+                    if low_p.endswith(".pdf"):
+                        self._export_pdf_handout(save_p, starred_only=starred_only_var.get())
+                    elif low_p.endswith(".md"):
+                        Path(save_p).parent.mkdir(parents=True, exist_ok=True)
+                        with open(save_p, "w", encoding="utf-8") as wf:
+                            wf.write(md_txt)
+                    else:
+                        Path(save_p).parent.mkdir(parents=True, exist_ok=True)
+                        with open(save_p, "w", encoding="utf-8") as wf:
+                            wf.write(html_txt)
+                    banner_lbl.configure(text=f"✓ Saved {os.path.basename(save_p)}")
+                except Exception as e:
+                    self._notify_error("File Save Failed", f"Could not save '{os.path.basename(save_p)}':\n{e}")
 
         def _open_in_browser():
-            self._build_formatted_markdown_and_html(starred_only=starred_only_var.get())
-            target_file = os.path.abspath(SHARED_HANDOUT_HTML)
-            if os.path.exists(target_file):
-                try:
-                    os.startfile(target_file) if os.name == "nt" else webbrowser.open("file://" + target_file)
-                except Exception:
+            try:
+                self._build_formatted_markdown_and_html(starred_only=starred_only_var.get())
+                target_file = os.path.abspath(SHARED_HANDOUT_HTML)
+                if not os.path.exists(target_file):
+                    raise FileNotFoundError(f"Handout file not found at:\n{target_file}")
+                if os.name == "nt":
+                    os.startfile(target_file)
+                else:
                     webbrowser.open("file://" + target_file)
                 banner_lbl.configure(text="✓ Opened in browser")
+            except Exception as e:
+                self._notify_error("Browser Open Failed", f"Could not open session log in browser:\n{e}")
 
         tk.Button(
             btn_row, text="📋 Copy Summary", font=("Segoe UI", 9, "bold"),
@@ -4036,97 +4315,6 @@ class WaveDesktopApp:
         }
     }
 
-    def _get_calibration_sample(self):
-        _, frame, _, _ = self.cam_stream.read()
-        return frame, float(self.cached_hand_score)
-
-    def _retry_camera_connection(self):
-        self.config["camera_enabled"] = True
-        self.ipc_config.save(self.config)
-        self.cam_stream.set_camera_enabled(True)
-        self._sync_camera_ui(True)
-        
-    def _apply_accessibility_profile(self):
-        tremor_on = bool(self.config.get("accessibility_tremor_filter", False))
-        if tremor_on:
-            # Heavy low-pass EMA smoothing (lower alpha = stronger tremor suppression)
-            self.draw_x_ema.alpha = 0.16
-            self.draw_y_ema.alpha = 0.16
-            self.live_conf_ema.alpha = 0.20
-            # Require longer, deliberate holds to prevent accidental triggers
-            self.PALM_HOLD_DURATION = 1.75
-            self.PEACE_HOLD_DURATION = 1.65
-            self.THUMB_HOLD_DURATION = 1.75
-        else:
-            # Standard responsive presenter defaults
-            self.draw_x_ema.alpha = 0.45
-            self.draw_y_ema.alpha = 0.45
-            self.live_conf_ema.alpha = 0.40
-            self.PALM_HOLD_DURATION = 1.20
-            self.PEACE_HOLD_DURATION = 1.10
-            self.THUMB_HOLD_DURATION = 1.20
-        
-
-    def _on_calibration_changed(self):
-        self.config = self.ipc_config.state
-        if hasattr(self, "clahe_toggle"):
-            self.clahe_toggle.configure(
-                image=self.assets["toggle_on"] if self.config.get("low_light_clahe", False) else self.assets["toggle_off"]
-            )
-        if hasattr(self, "roi_toggle"):
-            self.roi_toggle.configure(
-                image=self.assets["toggle_on"] if self.config.get("enable_roi_optional", False) else self.assets["toggle_off"]
-            )
-            self._apply_accessibility_profile()
-
-    def toggle_theme(self):
-        new_theme = "dark" if self.config.get("theme", "light") == "light" else "light"
-        self.config["theme"] = new_theme
-        self.ipc_config.save(self.config)
-        self.apply_theme(new_theme)
-
-    def apply_theme(self, theme_name="light"):
-        pal = self.THEMES.get(theme_name, self.THEMES["light"])
-        self.root.configure(bg=pal["BG_MAIN"])
-        self.navbar.configure(bg=pal["BG_CARD"], highlightbackground=pal["BORDER"])
-        self.content_container.configure(bg=pal["BG_MAIN"])
-        self.live_view.configure(bg=pal["BG_MAIN"])
-        self.settings_view.configure(bg=pal["BG_MAIN"])
-        self.telemetry_card.configure(bg=pal["BG_CARD"], highlightbackground=pal["BORDER"])
-        self.footer_card.configure(bg=pal["BG_CARD"], highlightbackground=pal["BORDER"])
-        self.live_gesture_title.configure(fg=pal["FG_PRIMARY"], bg=pal["BG_CARD"])
-        self.theme_btn.configure(bg=pal["PILL_BG"], fg=pal["FG_PRIMARY"], highlightbackground=pal["BORDER"])
-        if hasattr(self, "calibration_view"):
-            self.calibration_view.apply_theme(pal)
-        self.switch_tab(self.config.get("active_tab", "live"))
-
-    def switch_tab(self, tab_name):
-        if tab_name not in ("live", "calibration", "settings"):
-            tab_name = "live"
-        self.config["active_tab"] = tab_name
-        self.ipc_config.save(self.config)
-
-        pal = self.THEMES.get(self.config.get("theme", "light"), self.THEMES["light"])
-        self.live_view.pack_forget()
-        self.calibration_view.pack_forget()
-        self.settings_view.pack_forget()
-
-        for btn in (self.tab_live_btn, self.tab_calib_btn, self.tab_settings_btn):
-            btn.configure(bg=pal["PILL_BG"], fg=pal["FG_MUTED"])
-
-        if tab_name == "live":
-            self.live_view.pack(fill="both", expand=True)
-            self.tab_live_btn.configure(bg=pal["BG_CARD"], fg=pal["FG_PRIMARY"])
-            if not self.config.get("camera_enabled", True):
-                self.cam_off_rendered = False
-        elif tab_name == "calibration":
-            self.calibration_view.refresh_from_config()
-            self.calibration_view.pack(fill="both", expand=True)
-            self.tab_calib_btn.configure(bg=pal["BG_CARD"], fg=pal["ACCENT"])
-        else:
-            self.settings_view.pack(fill="both", expand=True)
-            self.tab_settings_btn.configure(bg=pal["BG_CARD"], fg=pal["ACCENT"])
-
     def __init__(self, root):
         self.root = root
         self.root.title("WAVE - Multimodal Camera-First Presentation Controller")
@@ -4135,6 +4323,7 @@ class WaveDesktopApp:
         self.root.configure(bg=self.BG_MAIN)
 
         self.ipc_config = IPCConfigManager(CONFIG_FILE)
+        self.personalization_engine = PersonalizationEngine()
         self.error_handler = ErrorHandler(
             root=self.root,
             callbacks={
@@ -4272,6 +4461,93 @@ class WaveDesktopApp:
         self.switch_tab(initial_tab)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.update_loop()
+
+    def _get_calibration_sample(self):
+        _, frame, _, _ = self.cam_stream.read()
+        return frame, float(self.cached_hand_score)
+
+    def _retry_camera_connection(self):
+        self.config["camera_enabled"] = True
+        self.ipc_config.save(self.config)
+        self.cam_stream.set_camera_enabled(True)
+        self._sync_camera_ui(True)
+
+    def _apply_accessibility_profile(self):
+        tremor_on = bool(self.config.get("accessibility_tremor_filter", False))
+        if tremor_on:
+            self.draw_x_ema.alpha = 0.16
+            self.draw_y_ema.alpha = 0.16
+            self.live_conf_ema.alpha = 0.20
+            self.PALM_HOLD_DURATION = 1.75
+            self.PEACE_HOLD_DURATION = 1.65
+            self.THUMB_HOLD_DURATION = 1.75
+        else:
+            self.draw_x_ema.alpha = 0.45
+            self.draw_y_ema.alpha = 0.45
+            self.live_conf_ema.alpha = 0.40
+            self.PALM_HOLD_DURATION = 1.20
+            self.PEACE_HOLD_DURATION = 1.10
+            self.THUMB_HOLD_DURATION = 1.20
+
+    def _on_calibration_changed(self):
+        self.config = self.ipc_config.state
+        if hasattr(self, "clahe_toggle"):
+            self.clahe_toggle.configure(
+                image=self.assets["toggle_on"] if self.config.get("low_light_clahe", False) else self.assets["toggle_off"]
+            )
+        if hasattr(self, "roi_toggle"):
+            self.roi_toggle.configure(
+                image=self.assets["toggle_on"] if self.config.get("enable_roi_optional", False) else self.assets["toggle_off"]
+            )
+        self._apply_accessibility_profile()
+
+    def toggle_theme(self):
+        new_theme = "dark" if self.config.get("theme", "light") == "light" else "light"
+        self.config["theme"] = new_theme
+        self.ipc_config.save(self.config)
+        self.apply_theme(new_theme)
+
+    def apply_theme(self, theme_name="light"):
+        pal = self.THEMES.get(theme_name, self.THEMES["light"])
+        self.root.configure(bg=pal["BG_MAIN"])
+        self.navbar.configure(bg=pal["BG_CARD"], highlightbackground=pal["BORDER"])
+        self.content_container.configure(bg=pal["BG_MAIN"])
+        self.live_view.configure(bg=pal["BG_MAIN"])
+        self.settings_view.configure(bg=pal["BG_MAIN"])
+        self.telemetry_card.configure(bg=pal["BG_CARD"], highlightbackground=pal["BORDER"])
+        self.footer_card.configure(bg=pal["BG_CARD"], highlightbackground=pal["BORDER"])
+        self.live_gesture_title.configure(fg=pal["FG_PRIMARY"], bg=pal["BG_CARD"])
+        self.theme_btn.configure(bg=pal["PILL_BG"], fg=pal["FG_PRIMARY"], highlightbackground=pal["BORDER"])
+        if hasattr(self, "calibration_view"):
+            self.calibration_view.apply_theme(pal)
+        self.switch_tab(self.config.get("active_tab", "live"))
+
+    def switch_tab(self, tab_name):
+        if tab_name not in ("live", "calibration", "settings"):
+            tab_name = "live"
+        self.config["active_tab"] = tab_name
+        self.ipc_config.save(self.config)
+
+        pal = self.THEMES.get(self.config.get("theme", "light"), self.THEMES["light"])
+        self.live_view.pack_forget()
+        self.calibration_view.pack_forget()
+        self.settings_view.pack_forget()
+
+        for btn in (self.tab_live_btn, self.tab_calib_btn, self.tab_settings_btn):
+            btn.configure(bg=pal["PILL_BG"], fg=pal["FG_MUTED"])
+
+        if tab_name == "live":
+            self.live_view.pack(fill="both", expand=True)
+            self.tab_live_btn.configure(bg=pal["BG_CARD"], fg=pal["FG_PRIMARY"])
+            if not self.config.get("camera_enabled", True):
+                self.cam_off_rendered = False
+        elif tab_name == "calibration":
+            self.calibration_view.refresh_from_config()
+            self.calibration_view.pack(fill="both", expand=True)
+            self.tab_calib_btn.configure(bg=pal["BG_CARD"], fg=pal["ACCENT"])
+        else:
+            self.settings_view.pack(fill="both", expand=True)
+            self.tab_settings_btn.configure(bg=pal["BG_CARD"], fg=pal["ACCENT"])
 
     def _anchor_ink_to_slide(self, slide_num, clear_after=True):
         if not self.air_canvas.has_ink:
@@ -4760,7 +5036,7 @@ class WaveDesktopApp:
 
     def toggle_spotlight_on_drawn_ink(self):
         """Toggles borderless Spotlight centered on drawn ink ON when OFF, and OFF when ON."""
-        currently_on = bool(self.spotlight_overlay.enabled or self.config.get("spotlight_enabled", False))
+        currently_on = bool(self.spotlight_overlay.enabled)
         new_flag = not currently_on
         self.config["spotlight_enabled"] = new_flag
         self.ipc_config.save(self.config)
@@ -5425,36 +5701,6 @@ class WaveDesktopApp:
             self.rebinding_gesture = None
             return
 
-    def switch_tab(self, tab_name):
-        if tab_name not in ("live", "calibration", "settings"):
-            tab_name = "live"
-        self.config["active_tab"] = tab_name
-        self.ipc_config.save(self.config)
-
-        pal = self.THEMES.get(self.config.get("theme", "light"), self.THEMES["light"])
-
-        
-        self.live_view.pack_forget()
-        self.calibration_view.pack_forget()
-        self.settings_view.pack_forget()
-
-        # Reset all 3 tab buttons to inactive pill color
-        for btn in (self.tab_live_btn, self.tab_calib_btn, self.tab_settings_btn):
-            btn.configure(bg=pal["PILL_BG"], fg=pal["FG_MUTED"])
-
-        if tab_name == "live":
-            self.live_view.pack(fill="both", expand=True)
-            self.tab_live_btn.configure(bg=pal["BG_CARD"], fg=pal["FG_PRIMARY"])
-            if not self.config.get("camera_enabled", True):
-                self.cam_off_rendered = False
-        elif tab_name == "calibration":
-            self.calibration_view.refresh_from_config()
-            self.calibration_view.pack(fill="both", expand=True)
-            self.tab_calib_btn.configure(bg=pal["BG_CARD"], fg=pal["ACCENT"])
-        else:
-            self.settings_view.pack(fill="both", expand=True)
-            self.tab_settings_btn.configure(bg=pal["BG_CARD"], fg=pal["ACCENT"])
-
     def toggle_engine(self):
         new_state = not self.config.get("recognition_enabled", True)
         self.config["recognition_enabled"] = new_state
@@ -5589,7 +5835,6 @@ class WaveDesktopApp:
                 self.root.after(30, self.update_loop)
                 return
 
-            #camera disconnected 
             if cam_on and (self.cam_stream.cap is None or not self.cam_stream.cap.isOpened()) and (now_tick - self.log_start_time) > 3.0:
                 self.error_handler.notify_camera_not_found()
 
@@ -5608,14 +5853,19 @@ class WaveDesktopApp:
 
                 if hasattr(self, "personalization_engine"):
                     self.personalization_engine.process(self.cached_landmarks, now_time)
+                    if getattr(self.personalization_engine, "active", False) and len(getattr(self.personalization_engine, "scales", [])) > 150:
+                        results = self.personalization_engine.finish()
+                        if results:
+                            self.config["user_swipe_speed"] = results["user_swipe_speed"]
+                            self.ipc_config.save(self.config)
+                            messagebox.showinfo("Success", "Personalization Complete! Swipe speed calibrated.")
 
                 active_title = self.os_dispatcher._get_active_window_title()
                 s_num, deck_t, _ = self.slide_tracker.get_live_slide_info(active_title)
                 self.knowledge_base.set_deck_title(deck_t)
                 self.pill_slide_val.configure(text=f" {s_num}")
                 self.voice_notes._update_slide_badge()
-                
-                hand_detected = self.cached_landmarks is not None
+
                 hand_detected = (self.cached_landmarks is not None) and (self.cached_hand_score >= 0.72)
                 if not hand_detected:
                     if recognition_on and is_live_tab and (now_time - self.no_hand_since) > 15.0:
@@ -6169,15 +6419,6 @@ class WaveDesktopApp:
                     self.video_label.configure(image=self.tk_video_img)
         except Exception as e:
             print(f"[WARN] Non-fatal loop recovery: {e}")
-            
-            if hasattr(self, "personalization_engine") and self.personalization_engine.active:
-                if len(self.personalization_engine.scales) > 150: # Roughly 5 seconds of data
-                    results = self.personalization_engine.finish()
-                    if results:
-                        self.config["user_swipe_speed"] = results["user_swipe_speed"]
-                        self.ipc_config.save(self.config)
-                        
-                        messagebox.showinfo("Success", "Personalization Complete! Swipe speed calibrated.")
 
         self.root.after(8, self.update_loop)
 
