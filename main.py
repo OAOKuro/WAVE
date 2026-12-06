@@ -4328,7 +4328,7 @@ class WaveDesktopApp:
             root=self.root,
             callbacks={
                 "retry_camera": self._retry_camera_connection,
-                "open_calibration": lambda: self.switch_tab("calibration"),
+                "open_calibration": lambda: self.switch_tab("settings"),
                 "reset_settings": self.reset_default_mappings
             }
         )
@@ -4456,11 +4456,23 @@ class WaveDesktopApp:
         self._sync_spotlight_ui(bool(self.config.get("spotlight_enabled", False)))
         self._sync_zoom_lock_ui(bool(self.config.get("zoom_unlocked", False)))
         initial_tab = self.config.get("active_tab", "live")
-        if initial_tab not in ("live", "calibration", "settings"):
+        if initial_tab not in ("live", "settings"):
             initial_tab = "live"
         self.switch_tab(initial_tab)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.update_loop()
+
+    def _on_lighting_slider_change(self, val):
+        float_val = float(val)
+        self.light_val_lbl.configure(text=f"{int(round(float_val * 100))}%")
+        self.config["lighting_sensitivity"] = round(float_val, 2)
+        self.ipc_config.save(self.config)
+
+    def _on_confidence_slider_change(self, val):
+        float_val = float(val)
+        self.conf_val_lbl.configure(text=f"{float_val:.2f}")
+        self.config["min_detection_confidence"] = round(float_val, 2)
+        self.ipc_config.save(self.config)
 
     def _get_calibration_sample(self):
         _, frame, _, _ = self.cam_stream.read()
@@ -4509,31 +4521,65 @@ class WaveDesktopApp:
 
     def apply_theme(self, theme_name="light"):
         pal = self.THEMES.get(theme_name, self.THEMES["light"])
+        self.config["theme"] = theme_name
+        # 1. Update instance constants so ALL newly-built widgets use new colors
+        self.BG_MAIN       = pal["BG_MAIN"]
+        self.BG_CARD       = pal["BG_CARD"]
+        self.BORDER_LIGHT  = pal["BORDER"]
+        self.SLATE_900     = pal["FG_PRIMARY"]
+        self.SLATE_700     = pal["FG_MUTED"]
+        self.SLATE_500     = pal["FG_MUTED"]
+        self.SLATE_400     = pal["FG_MUTED"]
+        self.BLUE_PRIMARY  = pal["ACCENT"]
+        self.PILL_BG       = pal["PILL_BG"]
+
+        # Semantic badge backgrounds (used in telemetry / status pills)
+        if theme_name == "dark":
+            self.BLUE_LIGHT_BG = "#1E3A8A"
+            self.GREEN_BG      = "#064E3B"
+            self.AMBER_BG      = "#78350F"
+            self.RED_BG        = "#7F1D1D"
+        else:
+            self.BLUE_LIGHT_BG = "#E8F1FD"
+            self.GREEN_BG      = "#DCFCE7"
+            self.AMBER_BG      = "#FEF3C7"
+            self.RED_BG        = "#FEE2E2"
+
+        # 2. Update persistent shells (navbar, root, containers)
         self.root.configure(bg=pal["BG_MAIN"])
         self.navbar.configure(bg=pal["BG_CARD"], highlightbackground=pal["BORDER"])
         self.content_container.configure(bg=pal["BG_MAIN"])
         self.live_view.configure(bg=pal["BG_MAIN"])
         self.settings_view.configure(bg=pal["BG_MAIN"])
-        self.telemetry_card.configure(bg=pal["BG_CARD"], highlightbackground=pal["BORDER"])
-        self.footer_card.configure(bg=pal["BG_CARD"], highlightbackground=pal["BORDER"])
-        self.live_gesture_title.configure(fg=pal["FG_PRIMARY"], bg=pal["BG_CARD"])
-        self.theme_btn.configure(bg=pal["PILL_BG"], fg=pal["FG_PRIMARY"], highlightbackground=pal["BORDER"])
-        if hasattr(self, "calibration_view"):
-            self.calibration_view.apply_theme(pal)
+        self.theme_btn.configure(bg=pal["PILL_BG"], fg=pal["FG_PRIMARY"],
+                                 highlightbackground=pal["BORDER"])
+
+        self.root.after(50, self._rebuild_navbar)
+
+        # 3. Destroy + rebuild Live view (uses new constants)
+        for child in self.live_view.winfo_children():
+            child.destroy()
+        self._build_live_presentation_view()
+
+        # 4. Destroy + rebuild Settings view (uses new constants)
+        for child in self.settings_view.winfo_children():
+            child.destroy()
+        self._build_vertical_settings_view()
+
+        # 5. Persist and return to the active tab
         self.switch_tab(self.config.get("active_tab", "live"))
 
     def switch_tab(self, tab_name):
-        if tab_name not in ("live", "calibration", "settings"):
+        if tab_name not in ("live", "settings"):
             tab_name = "live"
         self.config["active_tab"] = tab_name
         self.ipc_config.save(self.config)
 
         pal = self.THEMES.get(self.config.get("theme", "light"), self.THEMES["light"])
         self.live_view.pack_forget()
-        self.calibration_view.pack_forget()
         self.settings_view.pack_forget()
 
-        for btn in (self.tab_live_btn, self.tab_calib_btn, self.tab_settings_btn):
+        for btn in (self.tab_live_btn, self.tab_settings_btn):
             btn.configure(bg=pal["PILL_BG"], fg=pal["FG_MUTED"])
 
         if tab_name == "live":
@@ -4541,10 +4587,6 @@ class WaveDesktopApp:
             self.tab_live_btn.configure(bg=pal["BG_CARD"], fg=pal["FG_PRIMARY"])
             if not self.config.get("camera_enabled", True):
                 self.cam_off_rendered = False
-        elif tab_name == "calibration":
-            self.calibration_view.refresh_from_config()
-            self.calibration_view.pack(fill="both", expand=True)
-            self.tab_calib_btn.configure(bg=pal["BG_CARD"], fg=pal["ACCENT"])
         else:
             self.settings_view.pack(fill="both", expand=True)
             self.tab_settings_btn.configure(bg=pal["BG_CARD"], fg=pal["ACCENT"])
@@ -4642,20 +4684,15 @@ class WaveDesktopApp:
 
         self.tab_live_btn = tk.Label(
             tab_outer, text="Live Presentation", font=("Segoe UI", 9, "bold"),
+            bg=self.PILL_BG, fg=self.SLATE_700,
             padx=16, pady=5, cursor="hand2"
         )
         self.tab_live_btn.pack(side="left")
         self.tab_live_btn.bind("<Button-1>", lambda e: self.switch_tab("live"))
 
-        self.tab_calib_btn = tk.Label(
-            tab_outer, text="🎛 Calibration", font=("Segoe UI", 9, "bold"),
-            padx=16, pady=5, cursor="hand2"
-        )
-        self.tab_calib_btn.pack(side="left")
-        self.tab_calib_btn.bind("<Button-1>", lambda e: self.switch_tab("calibration"))
-
         self.tab_settings_btn = tk.Label(
             tab_outer, text="⚙ Settings & Keybinds", font=("Segoe UI", 9, "bold"),
+            bg=self.PILL_BG, fg=self.SLATE_700,
             padx=16, pady=5, cursor="hand2"
         )
         self.tab_settings_btn.pack(side="left")
@@ -4691,19 +4728,25 @@ class WaveDesktopApp:
         sep.pack(side="right", padx=12)
 
         self.cam_pill = tk.Frame(
-            right_frame, bg="#F1F5F9", highlightthickness=1, highlightbackground=self.BORDER_LIGHT,
+            right_frame, bg=self.PILL_BG, highlightthickness=1, highlightbackground=self.BORDER_LIGHT,
             padx=10, pady=4, cursor="hand2"
         )
         self.cam_pill.pack(side="right")
         self.cam_pill.bind("<Button-1>", lambda e: self.toggle_camera())
 
-        self.cam_dot = tk.Label(self.cam_pill, text="●", font=("Segoe UI", 8), fg=self.GREEN_TEXT, bg="#F1F5F9", cursor="hand2")
+        self.cam_dot = tk.Label(self.cam_pill, text="●", font=("Segoe UI", 8), fg=self.GREEN_TEXT, bg=self.PILL_BG, cursor="hand2")
         self.cam_dot.pack(side="left", padx=(0, 4))
         self.cam_dot.bind("<Button-1>", lambda e: self.toggle_camera())
 
-        self.cam_txt = tk.Label(self.cam_pill, text="CAM ACTIVE", font=("Segoe UI", 8, "bold"), fg=self.SLATE_700, bg="#F1F5F9", cursor="hand2")
+        self.cam_txt = tk.Label(self.cam_pill, text="CAM ACTIVE", font=("Segoe UI", 8, "bold"), fg=self.SLATE_700, bg=self.PILL_BG, cursor="hand2")
         self.cam_txt.pack(side="left")
         self.cam_txt.bind("<Button-1>", lambda e: self.toggle_camera())
+        
+    def _rebuild_navbar(self):
+        self.navbar.destroy()
+        self._build_navbar()
+        self.navbar.pack_forget() 
+        self.navbar.pack(side="top", fill="x", before=self.content_container)
 
     def _build_views(self):
         self.content_container = tk.Frame(self.root, bg=self.BG_MAIN)
@@ -4711,15 +4754,6 @@ class WaveDesktopApp:
 
         self.live_view = tk.Frame(self.content_container, bg=self.BG_MAIN)
         self.settings_view = tk.Frame(self.content_container, bg=self.BG_MAIN)
-        self.calibration_view = CalibrationPanel(
-            self.content_container,
-            self.ipc_config,
-            on_change_callback=self._on_calibration_changed,
-            on_save_callback=self._on_calibration_changed,
-            on_reset_roi=self.reset_roi_bounds,
-            sample_provider=self._get_calibration_sample,
-            on_personalize_callback=self.personalization_engine.start
-        )
 
         self._build_live_presentation_view()
         self._build_vertical_settings_view()
@@ -5322,60 +5356,86 @@ class WaveDesktopApp:
         self.settings_cam_toggle.bind("<Button-1>", lambda e: self.toggle_camera())
 
         v_row1 = tk.Frame(video_card, bg=self.BG_CARD)
-        v_row1.pack(fill="x", pady=2)
-        tk.Label(v_row1, text="AI Tracking Model Complexity", font=("Segoe UI", 9, "bold"), fg=self.SLATE_900, bg=self.BG_CARD).pack(side="left")
-        self._create_info_badge(
-            v_row1,
-            "Async MediaPipe Thread (Lite vs. Full)",
-            "Full mode processes at 640x480 for better distant hand tracking (5m-10m)."
-        )
+        tk.Label(
+            video_card, text="ENVIRONMENT & DETECTION CALIBRATION", 
+            font=("Segoe UI", 9, "bold"), fg=self.BLUE_PRIMARY, bg=self.BG_CARD
+        ).pack(anchor="w", pady=(10, 6))
 
-        mp_btn_box = tk.Frame(v_row1, bg=self.BG_CARD)
-        mp_btn_box.pack(side="right")
-        curr_comp = int(self.config.get("model_complexity", 0))
-
-        self.btn_comp_lite = tk.Label(
-            mp_btn_box, text="Lite (Fastest Latency)", font=("Segoe UI", 8, "bold"),
-            bg=self.BLUE_PRIMARY if curr_comp == 0 else self.PILL_BG,
-            fg="#FFFFFF" if curr_comp == 0 else self.SLATE_700,
-            padx=14, pady=3, cursor="hand2"
+        # 1. Lighting Sensitivity Slider
+        self.light_row = tk.Frame(video_card, bg=self.BG_CARD)
+        self.light_row.pack(fill="x", pady=2)
+        tk.Label(self.light_row, text="Lighting Sensitivity (Brightness Boost)", font=("Segoe UI", 9, "bold"), fg=self.SLATE_900, bg=self.BG_CARD).pack(side="left")
+        
+        self.light_val_lbl = tk.Label(self.light_row, text=f"{int(self.config.get('lighting_sensitivity', 0.5)*100)}%", font=("Segoe UI", 9, "bold"), fg=self.BLUE_PRIMARY, bg=self.BG_CARD)
+        self.light_val_lbl.pack(side="right")
+        
+        self.light_slider = tk.Scale(
+            video_card, from_=0.0, to=1.0, resolution=0.05, orient="horizontal",
+            showvalue=False, bg=self.BG_CARD, highlightthickness=0, 
+            troughcolor=self.PILL_BG, fg=self.BLUE_PRIMARY,
+            command=self._on_lighting_slider_change
         )
-        self.btn_comp_lite.pack(side="left", padx=(0, 6))
-        self.btn_comp_lite.bind("<Button-1>", lambda e: self._set_model_complexity(0))
+        self.light_slider.set(float(self.config.get("lighting_sensitivity", 0.50)))
+        self.light_slider.pack(fill="x", pady=(0, 8))
 
-        self.btn_comp_full = tk.Label(
-            mp_btn_box, text="Full (Deep Range)", font=("Segoe UI", 8, "bold"),
-            bg=self.BLUE_PRIMARY if curr_comp == 1 else self.PILL_BG,
-            fg="#FFFFFF" if curr_comp == 1 else self.SLATE_700,
-            padx=14, pady=3, cursor="hand2"
+        # 2. Confidence Threshold Slider
+        self.conf_row = tk.Frame(video_card, bg=self.BG_CARD)
+        self.conf_row.pack(fill="x", pady=2)
+        tk.Label(self.conf_row, text="Minimum Detection Confidence", font=("Segoe UI", 9, "bold"), fg=self.SLATE_900, bg=self.BG_CARD).pack(side="left")
+        
+        self.conf_val_lbl = tk.Label(self.conf_row, text=f"{self.config.get('min_detection_confidence', 0.65):.2f}", font=("Segoe UI", 9, "bold"), fg=self.BLUE_PRIMARY, bg=self.BG_CARD)
+        self.conf_val_lbl.pack(side="right")
+        
+        self.conf_slider = tk.Scale(
+            video_card, from_=0.40, to=0.95, resolution=0.05, orient="horizontal",
+            showvalue=False, bg=self.BG_CARD, highlightthickness=0, 
+            troughcolor=self.PILL_BG, fg=self.BLUE_PRIMARY,
+            command=self._on_confidence_slider_change
         )
-        self.btn_comp_full.pack(side="left")
-        self.btn_comp_full.bind("<Button-1>", lambda e: self._set_model_complexity(1))
+        self.conf_slider.set(float(self.config.get("min_detection_confidence", 0.65)))
+        self.conf_slider.pack(fill="x", pady=(0, 8))
 
-        v_row_spot = tk.Frame(video_card, bg=self.BG_CARD)
-        v_row_spot.pack(fill="x", pady=2)
-        tk.Label(v_row_spot, text="Spotlight Focus on Drawn Ink (Voice: exact word 'focus')", font=("Segoe UI", 9, "bold"), fg=self.SLATE_900, bg=self.BG_CARD).pack(side="left")
-        self._create_info_badge(
-            v_row_spot,
-            "Spotlight Focus Overlay",
-            "Centers soft spotlight focus on your drawn ink when you click Spot or say 'focus' (drag mouse to move, say 'focus' again to exit)."
-        )
-        self.spotlight_toggle = tk.Label(
-            v_row_spot,
-            image=self.assets["toggle_on"] if self.config.get("spotlight_enabled", False) else self.assets["toggle_off"],
+        # 3. Auto-Lighting Toggle
+        v_row_auto = tk.Frame(video_card, bg=self.BG_CARD)
+        v_row_auto.pack(fill="x", pady=2)
+        tk.Label(v_row_auto, text="Enable Auto-Lighting Adaptive Exposure", font=("Segoe UI", 9, "bold"), fg=self.SLATE_900, bg=self.BG_CARD).pack(side="left")
+        self.auto_light_toggle = tk.Label(
+            v_row_auto,
+            image=self.assets["toggle_on"] if self.config.get("enable_auto_lighting_optional", False) else self.assets["toggle_off"],
             bg=self.BG_CARD, cursor="hand2"
         )
-        self.spotlight_toggle.pack(side="right")
-        self.spotlight_toggle.bind("<Button-1>", lambda e: self._on_settings_spotlight_toggle())
+        self.auto_light_toggle.pack(side="right")
+        self.auto_light_toggle.bind("<Button-1>", lambda e: self._toggle_boolean_setting("enable_auto_lighting_optional", self.auto_light_toggle))
 
+        # 4. CLAHE Low-Light Toggle
+        v_row_clahe = tk.Frame(video_card, bg=self.BG_CARD)
+        v_row_clahe.pack(fill="x", pady=2)
+        tk.Label(v_row_clahe, text="Low-Light Contrast Boost (CLAHE)", font=("Segoe UI", 9, "bold"), fg=self.SLATE_900, bg=self.BG_CARD).pack(side="left")
+        self.clahe_toggle = tk.Label(
+            v_row_clahe,
+            image=self.assets["toggle_on"] if self.config.get("low_light_clahe", False) else self.assets["toggle_off"],
+            bg=self.BG_CARD, cursor="hand2"
+        )
+        self.clahe_toggle.pack(side="right")
+        self.clahe_toggle.bind("<Button-1>", lambda e: self._toggle_boolean_setting("low_light_clahe", self.clahe_toggle))
+
+        # 5. Accessibility Tremor Filter Toggle
+        v_row_tremor = tk.Frame(video_card, bg=self.BG_CARD)
+        v_row_tremor.pack(fill="x", pady=2)
+        tk.Label(v_row_tremor, text="♿ Accessibility: Tremor Stabilization", font=("Segoe UI", 9, "bold"), fg=self.SLATE_900, bg=self.BG_CARD).pack(side="left")
+        self.tremor_toggle = tk.Label(
+            v_row_tremor,
+            image=self.assets["toggle_on"] if self.config.get("accessibility_tremor_filter", False) else self.assets["toggle_off"],
+            bg=self.BG_CARD, cursor="hand2"
+        )
+        self.tremor_toggle.pack(side="right")
+        self.tremor_toggle.bind("<Button-1>", lambda e: self._toggle_boolean_setting("accessibility_tremor_filter", self.tremor_toggle))
+
+        # 6. ROI Controls (Replacing Lester's Old ROI Row)
         v_row_roi = tk.Frame(video_card, bg=self.BG_CARD)
         v_row_roi.pack(fill="x", pady=2)
         tk.Label(v_row_roi, text="Presenter Region of Interest (ROI) Focus Zone", font=("Segoe UI", 9, "bold"), fg=self.SLATE_900, bg=self.BG_CARD).pack(side="left")
-        self._create_info_badge(
-            v_row_roi,
-            "Interactive Presenter ROI Calibration",
-            "Isolates gesture detection strictly to your custom presenter zone."
-        )
+        
         self.roi_toggle = tk.Label(
             v_row_roi,
             image=self.assets["toggle_on"] if self.config.get("enable_roi_optional", False) else self.assets["toggle_off"],
@@ -5392,20 +5452,6 @@ class WaveDesktopApp:
         reset_roi_btn.pack(side="right", padx=(0, 12))
         reset_roi_btn.bind("<Button-1>", lambda e: self.reset_roi_bounds())
 
-        v_row2 = tk.Frame(video_card, bg=self.BG_CARD)
-        v_row2.pack(fill="x", pady=2)
-        tk.Label(v_row2, text="Low-Light Contrast Boost (CLAHE)", font=("Segoe UI", 9, "bold"), fg=self.SLATE_900, bg=self.BG_CARD).pack(side="left")
-        self._create_info_badge(
-            v_row2,
-            "Low-Light Contrast Boost (OpenCV YCrCb CLAHE)",
-            "Boosts finger edge visibility in dim lecture halls."
-        )
-        self.clahe_toggle = tk.Label(
-            v_row2,
-            image=self.assets["toggle_on"] if self.config.get("low_light_clahe", False) else self.assets["toggle_off"],
-            bg=self.BG_CARD, cursor="hand2"
-        )
-        self.clahe_toggle.pack(side="right")
         self.clahe_toggle.bind("<Button-1>", lambda e: self._toggle_boolean_setting("low_light_clahe", self.clahe_toggle))
 
         col_header = tk.Frame(wrapper, bg=self.BG_MAIN)

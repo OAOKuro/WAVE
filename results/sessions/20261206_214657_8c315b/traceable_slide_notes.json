@@ -1,0 +1,179 @@
+{
+  "session_id": "20261206_214657_8c315b",
+  "deck_title": "WAVE Presentation",
+  "updated_at": "2026-12-06 21:59:58",
+  "slides": {
+    "2": {
+      "slide_number": 2,
+      "starred": false,
+      "starred_at": "",
+      "starred_seq": 0,
+      "segments": [],
+      "snapshots": [
+        {
+          "id": "snap_f6bb7c28",
+          "slide_number": 2,
+          "timestamp": "21:48:49",
+          "caption": "Slide ink snapshot (slide_2_NOTE_20261206_214848.png).",
+          "path": "C:\\xampp\\htdocs\\WAVE\\results\\slide_snapshots\\slide_2_NOTE_20261206_214848.png",
+          "bbox": [
+            852,
+            286,
+            1221,
+            537
+          ],
+          "seq": 1
+        },
+        {
+          "id": "snap_1aa672ea",
+          "slide_number": 2,
+          "timestamp": "21:49:24",
+          "caption": "Slide ink snapshot (slide_2_NOTE_20261206_214924.png).",
+          "path": "C:\\xampp\\htdocs\\WAVE\\results\\slide_snapshots\\slide_2_NOTE_20261206_214924.png",
+          "bbox": [
+            981,
+            292,
+            1057,
+            373
+          ],
+          "seq": 2
+        }
+      ],
+      "qa_items": []
+    },
+    "6": {
+      "slide_number": 6,
+      "starred": false,
+      "starred_at": "",
+      "starred_seq": 0,
+      "segments": [],
+      "snapshots": [
+        {
+          "id": "snap_2b1be076",
+          "slide_number": 6,
+          "timestamp": "21:53:25",
+          "caption": "Slide ink snapshot (slide_6_NOTE_20261206_215325.png).",
+          "path": "C:\\xampp\\htdocs\\WAVE\\results\\slide_snapshots\\slide_6_NOTE_20261206_215325.png",
+          "bbox": [
+            295,
+            297,
+            910,
+            752
+          ],
+          "seq": 8
+        }
+      ],
+      "qa_items": []
+    },
+    "7": {
+      "slide_number": 7,
+      "starred": false,
+      "starred_at": "",
+      "starred_seq": 0,
+      "segments": [],
+      "snapshots": [
+        {
+          "id": "snap_06c3bd45",
+          "slide_number": 7,
+          "timestamp": "21:53:18",
+          "caption": "Slide ink snapshot (slide_7_NOTE_20261206_215318.png).",
+          "path": "C:\\xampp\\htdocs\\WAVE\\results\\slide_snapshots\\slide_7_NOTE_20261206_215318.png",
+          "bbox": [
+            587,
+            267,
+            1007,
+            539
+          ],
+          "seq": 7
+        }
+      ],
+      "qa_items": []
+    },
+    "8": {
+      "slide_number": 8,
+      "starred": false,
+      "starred_at": "",
+      "starred_seq": 0,
+      "segments": [],
+      "snapshots": [
+        {
+          "id": "snap_a33db9fc",
+          "slide_number": 8,
+          "timestamp": "21:53:09",
+          "caption": "Slide ink snapshot (slide_8_NOTE_20261206_215309.png).",
+          "path": "C:\\xampp\\htdocs\\WAVE\\results\\slide_snapshots\\slide_8_NOTE_20261206_215309.png",
+          "bbox": [
+            533,
+            220,
+            984,
+            448
+          ],
+          "seq": 6
+        }
+      ],
+      "qa_items": []
+    },
+    "10": {
+      "slide_number": 10,
+      "starred": false,
+      "starred_at": "",
+      "starred_seq": 0,
+      "segments": [],
+      "snapshots": [
+        {
+          "id": "snap_f6d2d160",
+          "slide_number": 10,
+          "timestamp": "21:52:56",
+          "caption": "Slide ink snapshot (slide_10_NOTE_20261206_215256.png).",
+          "path": "C:\\xampp\\htdocs\\WAVE\\results\\slide_snapshots\\slide_10_NOTE_20261206_215256.png",
+          "bbox": [
+            888,
+            319,
+            1090,
+            434
+          ],
+          "seq": 5
+        }
+      ],
+      "qa_items": []
+    },
+    "11": {
+      "slide_number": 11,
+      "starred": false,
+      "starred_at": "",
+      "starred_seq": 0,
+      "segments": [],
+      "snapshots": [
+        {
+          "id": "snap_7a1e228e",
+          "slide_number": 11,
+          "timestamp": "21:52:38",
+          "caption": "Slide ink snapshot (slide_11_NOTE_20261206_215238.png).",
+          "path": "C:\\xampp\\htdocs\\WAVE\\results\\slide_snapshots\\slide_11_NOTE_20261206_215238.png",
+          "bbox": [
+            848,
+            303,
+            1188,
+            604
+          ],
+          "seq": 3
+        },
+        {
+          "id": "snap_e2d220fc",
+          "slide_number": 11,
+          "timestamp": "21:52:47",
+          "caption": "Slide ink snapshot (slide_11_NOTE_20261206_215247.png).",
+          "path": "C:\\xampp\\htdocs\\WAVE\\results\\slide_snapshots\\slide_11_NOTE_20261206_215247.png",
+          "bbox": [
+            641,
+            246,
+            962,
+            557
+          ],
+          "seq": 4
+        }
+      ],
+      "qa_items": []
+    }
+  }
+}

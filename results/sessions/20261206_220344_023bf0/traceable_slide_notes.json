@@ -1,0 +1,31 @@
+{
+  "session_id": "20261206_220344_023bf0",
+  "deck_title": "WAVE Presentation",
+  "updated_at": "2026-12-06 22:05:52",
+  "slides": {
+    "2": {
+      "slide_number": 2,
+      "starred": false,
+      "starred_at": "",
+      "starred_seq": 0,
+      "segments": [],
+      "snapshots": [
+        {
+          "id": "snap_279c4da1",
+          "slide_number": 2,
+          "timestamp": "22:04:44",
+          "caption": "Slide ink snapshot (slide_2_NOTE_20261206_220443.png).",
+          "path": "C:\\xampp\\htdocs\\WAVE\\results\\slide_snapshots\\slide_2_NOTE_20261206_220443.png",
+          "bbox": [
+            685,
+            373,
+            819,
+            474
+          ],
+          "seq": 1
+        }
+      ],
+      "qa_items": []
+    }
+  }
+}
