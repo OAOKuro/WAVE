@@ -1,5 +1,5 @@
 {
-    "camera_enabled": true,
+    "camera_enabled": false,
     "recognition_enabled": true,
     "min_detection_confidence": 0.7,
     "min_tracking_confidence": 0.7,
@@ -9,15 +9,15 @@
     "show_skeleton_overlay": true,
     "enable_roi_optional": false,
     "roi_bounds": [
-        0.458,
-        0.235,
-        0.849,
-        0.901
+        0.16,
+        0.1,
+        0.84,
+        0.9
     ],
     "swipe_cooldown": 0.5,
     "zoom_sensitivity": 0.06,
     "enable_zoom_optional": true,
-    "zoom_unlocked": false,
+    "zoom_unlocked": true,
     "enable_air_draw": true,
     "enable_voice_notes": true,
     "enable_slideshow_launch": true,
@@ -39,8 +39,8 @@
         "Pinch In / Out": true,
         "Index Finger Point": true
     },
-    "lighting_sensitivity": 0.5,
-    "enable_auto_lighting_optional": true,
+    "lighting_sensitivity": 0.1,
+    "enable_auto_lighting_optional": false,
     "sandbox_mode": false,
     "theme": "light",
     "pace_target_minutes": 1.0,
@@ -55,6 +55,6 @@
         "x_max": 0.85,
         "y_max": 0.85
     },
-    "accessibility_tremor_filter": true,
+    "accessibility_tremor_filter": false,
     "user_swipe_speed": 0.1241379124682194
 }

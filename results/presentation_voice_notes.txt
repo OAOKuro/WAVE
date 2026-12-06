@@ -13,3 +13,12 @@
 [09:42:02 | Slide 1 | 📑 SLIDE] Navigation with a slide aware voice assistant that listened continuously through your default microphone without cutting off your script. Automatically tags each note with the active slide and tighten stamp and jumps straight to commands like jump to slide 10 across presentation platforms.
 [09:42:18 | Slide 1 | ⭐ IMPORTANT] It also highlights key study and presentation moments, including important key takeaways. Remember reminders.
 [09:42:24 | Slide 1 | 🎓 EXAM] Slide references, gesture controls, and exam points while keeping the microphone active so you can keep presenting seamlessly.
+[21:48:49 | Slide 2 | SNAPSHOT] Slide ink snapshot (slide_2_NOTE_20261206_214848.png). -> C:\xampp\htdocs\WAVE\results\slide_snapshots\slide_2_NOTE_20261206_214848.png
+[21:49:24 | Slide 2 | SNAPSHOT] Slide ink snapshot (slide_2_NOTE_20261206_214924.png). -> C:\xampp\htdocs\WAVE\results\slide_snapshots\slide_2_NOTE_20261206_214924.png
+[21:52:38 | Slide 11 | SNAPSHOT] Slide ink snapshot (slide_11_NOTE_20261206_215238.png). -> C:\xampp\htdocs\WAVE\results\slide_snapshots\slide_11_NOTE_20261206_215238.png
+[21:52:47 | Slide 11 | SNAPSHOT] Slide ink snapshot (slide_11_NOTE_20261206_215247.png). -> C:\xampp\htdocs\WAVE\results\slide_snapshots\slide_11_NOTE_20261206_215247.png
+[21:52:56 | Slide 10 | SNAPSHOT] Slide ink snapshot (slide_10_NOTE_20261206_215256.png). -> C:\xampp\htdocs\WAVE\results\slide_snapshots\slide_10_NOTE_20261206_215256.png
+[21:53:09 | Slide 8 | SNAPSHOT] Slide ink snapshot (slide_8_NOTE_20261206_215309.png). -> C:\xampp\htdocs\WAVE\results\slide_snapshots\slide_8_NOTE_20261206_215309.png
+[21:53:18 | Slide 7 | SNAPSHOT] Slide ink snapshot (slide_7_NOTE_20261206_215318.png). -> C:\xampp\htdocs\WAVE\results\slide_snapshots\slide_7_NOTE_20261206_215318.png
+[21:53:25 | Slide 6 | SNAPSHOT] Slide ink snapshot (slide_6_NOTE_20261206_215325.png). -> C:\xampp\htdocs\WAVE\results\slide_snapshots\slide_6_NOTE_20261206_215325.png
+[22:04:44 | Slide 2 | SNAPSHOT] Slide ink snapshot (slide_2_NOTE_20261206_220443.png). -> C:\xampp\htdocs\WAVE\results\slide_snapshots\slide_2_NOTE_20261206_220443.png

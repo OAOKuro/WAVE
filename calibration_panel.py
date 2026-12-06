@@ -28,7 +28,7 @@ class CalibrationPanel(tk.Frame):
 
     def _build_ui(self):
         self.wrapper = tk.Frame(self)
-        self.wrapper.pack(fill="both", expand=True, padx=56, pady=14)
+        self.wrapper.pack(fill="both", expand=True, padx=56, pady=12)
 
         # Header Row
         self.header = tk.Frame(self.wrapper)
@@ -61,7 +61,7 @@ class CalibrationPanel(tk.Frame):
 
         self.save_btn = tk.Label(
             btn_box, text="💾 Save Calibration", font=("Segoe UI", 9, "bold"),
-            padx=14, pady=7, cursor="hand2"
+            fg="#FFFFFF", bg="#5270F8", padx=14, pady=6, cursor="hand2"
         )
         self.save_btn.pack(side="right", padx=(8, 0))
         self.save_btn.bind("<Button-1>", lambda e: self._save_calibration(show_popup=True))
@@ -163,7 +163,7 @@ class CalibrationPanel(tk.Frame):
         self.tremor_chk.pack(side="left")
 
         # Right Column Card 1: Region of Interest (ROI)
-        self.roi_card = tk.Frame(self.right_col, padx=18, pady=14, highlightthickness=1)
+        self.roi_card = tk.Frame(self.right_col, padx=22, pady=8, highlightthickness=1)
         self.roi_card.pack(fill="x", pady=(0, 10))
         self.cards.append(self.roi_card)
 
@@ -201,7 +201,7 @@ class CalibrationPanel(tk.Frame):
         self.roi_reset_small.bind("<Button-1>", lambda e: self._handle_reset_roi())
 
         # Right Column Card 2: Settings Persistence Summary (Figure 4.6)
-        self.persist_card = tk.Frame(self.right_col, padx=18, pady=14, highlightthickness=1)
+        self.persist_card = tk.Frame(self.right_col, padx=22, pady=8, highlightthickness=1)
         self.persist_card.pack(fill="both", expand=True)
         self.cards.append(self.persist_card)
 
@@ -224,7 +224,7 @@ class CalibrationPanel(tk.Frame):
             self.on_personalize_callback()    
 
     def _build_slider_card(self, parent, title, desc, key, min_val, max_val, default, step, fmt_fn):
-        card = tk.Frame(parent, padx=18, pady=12, highlightthickness=1)
+        card = tk.Frame(parent, padx=22, pady=8, highlightthickness=1)
         card.pack(fill="x", pady=(0, 10))
         self.cards.append(card)
 
