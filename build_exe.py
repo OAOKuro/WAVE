@@ -26,8 +26,12 @@ def build():
         # Bundle project data folders/files
         f"--add-data=config.json{sep}.",
         f"--add-data=models{sep}models",
-        "main.py",
     ]
+
+    if os.path.isdir("assets"):
+        command.append(f"--add-data=assets{sep}assets")
+
+    command.append("main.py")
 
     # Automatically include icon.ico if present in project root
     if os.path.exists("icon.ico"):
