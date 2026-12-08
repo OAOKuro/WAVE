@@ -228,7 +228,12 @@ class AsyncMediaPipeTracker:
         self.latest_landmarks = None
         self.latest_hand_score = 0.0
         self.latest_infer_ms = 5.5
+        self.latest_second_hand_ignored = False
         self.last_cam_id = -1
+
+        self._primary_anchor = None  # (wrist_x, wrist_y, palm_scale, last_seen_ts)
+        self._max_anchor_jump = 0.34
+        self._anchor_ttl_sec = 0.65
 
         cfg = self.config_getter()
         self._active_complexity = int(cfg.get("model_complexity", 0))
@@ -242,7 +247,7 @@ class AsyncMediaPipeTracker:
     def _create_hands(self, complexity, min_det):
         return self.mp_hands.Hands(
             static_image_mode=False,
-            max_num_hands=1,
+            max_num_hands=2,
             model_complexity=int(complexity),
             min_detection_confidence=float(min_det),
             min_tracking_confidence=0.50
@@ -253,6 +258,56 @@ class AsyncMediaPipeTracker:
         y, cr, cb = cv2.split(ycrcb)
         y_eq = self.clahe.apply(y)
         return cv2.cvtColor(cv2.merge((y_eq, cr, cb)), cv2.COLOR_YCrCb2BGR)
+
+    @staticmethod
+    def _extract_hand_anchor(hand_lms):
+        wrist = hand_lms.landmark[0]
+        middle_mcp = hand_lms.landmark[9]
+        palm_scale = max(math.hypot(middle_mcp.x - wrist.x, middle_mcp.y - wrist.y), 1e-4)
+        return float(wrist.x), float(wrist.y), float(palm_scale)
+
+    def reset_primary_hand_lock(self):
+        with self.lock:
+            self._primary_anchor = None
+            self.latest_second_hand_ignored = False
+
+    def _select_primary_hand(self, multi_hand_landmarks, multi_handedness, now_ts):
+        candidates = []
+        for idx, hand_lms in enumerate(multi_hand_landmarks):
+            score = (
+                float(multi_handedness[idx].classification[0].score)
+                if multi_handedness and idx < len(multi_handedness) and multi_handedness[idx].classification
+                else 0.90
+            )
+            if score >= 0.72:
+                wx, wy, pscale = self._extract_hand_anchor(hand_lms)
+                candidates.append((hand_lms, score, wx, wy, pscale))
+
+        if not candidates:
+            if self._primary_anchor is not None and (now_ts - self._primary_anchor[3]) > self._anchor_ttl_sec:
+                self._primary_anchor = None
+            return None, 0.0, False
+
+        second_ignored = len(candidates) > 1
+
+        if self._primary_anchor is not None and (now_ts - self._primary_anchor[3]) <= self._anchor_ttl_sec:
+            ax, ay, ascale, _ = self._primary_anchor
+
+            def _match_cost(item):
+                _, _, wx, wy, pscale = item
+                pos_dist = math.hypot(wx - ax, wy - ay)
+                scale_diff = abs(pscale - ascale) / max(ascale, 1e-4)
+                return pos_dist + 0.12 * min(scale_diff, 1.5)
+
+            best = min(candidates, key=_match_cost)
+            _, b_score, b_wx, b_wy, b_pscale = best
+            if math.hypot(b_wx - ax, b_wy - ay) <= self._max_anchor_jump:
+                self._primary_anchor = (b_wx, b_wy, b_pscale, now_ts)
+                return best[0], b_score, second_ignored
+
+        best = max(candidates, key=lambda c: c[4])
+        self._primary_anchor = (best[2], best[3], best[4], now_ts)
+        return best[0], best[1], second_ignored
 
     def _worker_loop(self):
         freq = cv2.getTickFrequency()
@@ -297,27 +352,38 @@ class AsyncMediaPipeTracker:
                 results = None
 
             infer_ms = ((cv2.getTickCount() - t0) / freq) * 1000.0
+            now_ts = time.perf_counter()
 
             with self.lock:
                 self.latest_infer_ms = 0.80 * self.latest_infer_ms + 0.20 * infer_ms
                 if results and results.multi_hand_landmarks:
-                    score = (
-                        float(results.multi_handedness[0].classification[0].score)
-                        if results.multi_handedness else 0.90
+                    chosen_lms, chosen_score, second_ignored = self._select_primary_hand(
+                        results.multi_hand_landmarks,
+                        getattr(results, "multi_handedness", None),
+                        now_ts,
                     )
-                    if score >= 0.72:
-                        self.latest_landmarks = results.multi_hand_landmarks[0]
-                        self.latest_hand_score = score
-                    else:
-                        self.latest_landmarks = None
-                        self.latest_hand_score = 0.0
+                    self.latest_landmarks = chosen_lms
+                    self.latest_hand_score = chosen_score
+                    self.latest_second_hand_ignored = second_ignored
                 else:
+                    if self._primary_anchor is not None and (now_ts - self._primary_anchor[3]) > self._anchor_ttl_sec:
+                        self._primary_anchor = None
                     self.latest_landmarks = None
                     self.latest_hand_score = 0.0
+                    self.latest_second_hand_ignored = False
 
     def get_latest(self):
         with self.lock:
             return self.latest_landmarks, self.latest_hand_score, self.latest_infer_ms
+
+    def get_tracking_state(self):
+        with self.lock:
+            return (
+                self.latest_landmarks,
+                self.latest_hand_score,
+                self.latest_infer_ms,
+                self.latest_second_hand_ignored,
+            )
 
     def close(self):
         self.running = False
@@ -341,7 +407,7 @@ class AsyncMediaPipeTracker:
         if abs(delta) >= 2.0:
             img = cv2.convertScaleAbs(img, alpha=1.0, beta=delta)
         return img
-        
+
     @staticmethod
     def _adjust_lighting(bgr, sensitivity=0.50, auto_light=False):
         img = bgr
@@ -929,7 +995,7 @@ class PredictiveContextSpeechEngine:
     }
 
     SENTENCE_CLAUSE_MARKERS = re.compile(
-        r"\b(?:because|since|so that|in order to|we need to|we should|i want to|i need to|let us|let's|where|which|that|when|if|although|though)\b",
+        r"\b(?:because|since|so that|in order to|we need to|we should|i want to|i need to|let us|let's|where|which|that|when|if|although|though|for example|such as|means|represents|shows|explains|in this|on this)\b",
         flags=re.IGNORECASE,
     )
 
@@ -942,8 +1008,8 @@ class PredictiveContextSpeechEngine:
 
     @classmethod
     def _is_likely_spoken_sentence(cls, raw_text: str, cleaned_cmd: str) -> bool:
-        """Returns True when the utterance looks like natural speech/explanation rather than a standalone command."""
-        raw_low = re.sub(r"[^\w\s]", " ", str(raw_text or "").lower()).strip()
+        """Returns True when the utterance looks like natural presentation speech rather than a command."""
+        raw_low = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(str(raw_text or "")).lower()).strip()
         raw_low = re.sub(r"\s+", " ", raw_low)
         if not raw_low:
             return False
@@ -959,7 +1025,7 @@ class PredictiveContextSpeechEngine:
     @classmethod
     def _clean_command_utterance(cls, text: str) -> str:
         """Normalizes and strips optional polite prefixes/suffixes so standalone commands match
-        while regular sentences containing command words stay as spoken transcripts."""
+        while regular presentation sentences containing command words stay as spoken transcripts."""
         raw_str = str(text or "").strip()
         low = re.sub(r"[^\w\s]", " ", cls.normalize_raw_transcript(raw_str).lower()).strip()
         low = re.sub(r"\s+", " ", low)
@@ -1084,11 +1150,19 @@ class PredictiveContextSpeechEngine:
         if not raw:
             return None
 
-        m = re.match(r"^(?:please\s+)?(?:save|safe|park)\s+(?:a\s+|this\s+)?(?:question|q\s*and\s*a|qa|follow\s*up)\s*[:,\-]?\s*(.+)$", raw, flags=re.IGNORECASE)
+        m = re.match(
+            r"^(?:please\s+|hey\s+wave[,:\s]*|wave[,:\s]*)?(?:save|safe|park)\s+(?:a\s+|this\s+)?(?:question|q\s*and\s*a|qa|follow\s*up)\b[\s,:;\-]*\s*(.+)$",
+            raw,
+            flags=re.IGNORECASE,
+        )
         if m and m.group(1).strip():
             return m.group(1).strip()
 
-        m2 = re.match(r"^(?:please\s+)?question\s+for\s+later\s*[:,\-]?\s*(.+)$", raw, flags=re.IGNORECASE)
+        m2 = re.match(
+            r"^(?:please\s+|hey\s+wave[,:\s]*|wave[,:\s]*)?question\s+for\s+later\b[\s,:;\-]*\s*(.+)$",
+            raw,
+            flags=re.IGNORECASE,
+        )
         if m2 and m2.group(1).strip():
             return m2.group(1).strip()
 
@@ -1493,6 +1567,8 @@ class VoiceStickyNoteManager:
     DEFAULT_W = 540
     DEFAULT_H = 440
     EDGE_TOL = 7
+    COMMAND_RESPONSE_DELAY_MS = 200   # 0.2s command response delay
+    QA_FOLLOWUP_WAIT_SEC = 0.80        # 0.80s wait window after standalone 'save question'
 
     def __init__(
         self,
@@ -1539,6 +1615,8 @@ class VoiceStickyNoteManager:
         self._is_compact = False
         self._saved_geometry = None
         self._pending_qa_capture = False
+        self._pending_qa_deadline = 0.0
+        self._pending_cmd_job = None
         self._timeline_seq = 0
         self._timeline_events: list[dict] = []
 
@@ -1618,6 +1696,20 @@ class VoiceStickyNoteManager:
         except Exception:
             pass
 
+    def _schedule_delayed_command(self, fn):
+        if self._pending_cmd_job is not None:
+            try:
+                self.root.after_cancel(self._pending_cmd_job)
+            except Exception:
+                pass
+            self._pending_cmd_job = None
+
+        def _run():
+            self._pending_cmd_job = None
+            fn()
+
+        self._pending_cmd_job = self.root.after(self.COMMAND_RESPONSE_DELAY_MS, _run)
+
     def toggle_notes_window_visibility(self):
         if self.note_win is not None and self.note_win.winfo_exists() and self.note_win.winfo_ismapped():
             self._hide_sticky_window_only()
@@ -1672,7 +1764,7 @@ class VoiceStickyNoteManager:
         if not all_qa:
             tk.Label(
                 modal,
-                text="No questions saved yet.\n\nSay 'Save question: <your question>' or click '+ Park Q&A' to add one.",
+                text="No questions saved yet.\n\nSay 'Save question <your question>' or click '+ Park Q&A' to add one.",
                 font=("Segoe UI", 9), fg="#64748B", bg="#FFFFFF", pady=24
             ).pack()
             return
@@ -1691,22 +1783,9 @@ class VoiceStickyNoteManager:
                 row,
                 text=f"Q{idx}. [{q.timestamp} • Slide #{q.slide_number}]  {q.question_text}",
                 font=("Segoe UI", 9, "bold"),
-                fg="#1E293B", bg="#FFFFFF", anchor="w", justify="left", wraplength=390
+                fg="#1E293B", bg="#FFFFFF", anchor="w", justify="left", wraplength=490
             )
             q_lbl.pack(side="left", fill="x", expand=True)
-
-            jump_btn = tk.Label(
-                row, text=f"Slide #{q.slide_number} →", font=("Segoe UI", 8, "bold"),
-                fg="#FFFFFF", bg="#6D28D9", padx=10, pady=3, cursor="hand2"
-            )
-            jump_btn.pack(side="right")
-
-            def _go(target=q.slide_number):
-                _on_qa_close()
-                if self.on_jump_to_slide:
-                    self.on_jump_to_slide(target)
-
-            jump_btn.bind("<Button-1>", lambda e, fn=_go: fn())
 
     def open_starred_slides_deck_dialog(self):
         starred_list = self.kb.get_starred_slides()
@@ -1740,7 +1819,7 @@ class VoiceStickyNoteManager:
         modal.protocol("WM_DELETE_WINDOW", _on_star_close)
 
         tk.Label(
-            modal, text="⭐ Starred Slides — Spoken Highlights & Slide Jump",
+            modal, text="⭐ Starred Slides — Spoken Highlights & Slide Pictures",
             font=("Segoe UI", 13, "bold"), fg="#0F172A", bg="#FFFFFF", pady=10
         ).pack()
 
@@ -1763,19 +1842,6 @@ class VoiceStickyNoteManager:
                 font=("Segoe UI", 9, "bold"), fg="#0F172A", bg="#FFFFFF", anchor="w"
             ).pack(side="left", fill="x", expand=True)
 
-            jump_btn = tk.Label(
-                top_r, text="Go to Slide →", font=("Segoe UI", 8, "bold"),
-                fg="#FFFFFF", bg="#136DEC", padx=10, pady=3, cursor="hand2"
-            )
-            jump_btn.pack(side="right")
-
-            def _go(target=rec.slide_number):
-                _on_star_close()
-                if self.on_jump_to_slide:
-                    self.on_jump_to_slide(target)
-
-            jump_btn.bind("<Button-1>", lambda e, fn=_go: fn())
-
             if rec.segments:
                 talked_txt = " • ".join(f"[{s.timestamp}] {s.clean_text}" for s in rec.segments)
             else:
@@ -1784,7 +1850,7 @@ class VoiceStickyNoteManager:
             tk.Label(
                 card, text=f"Talked about: {talked_txt}",
                 font=("Segoe UI", 8), fg="#475569", bg="#FFFFFF",
-                anchor="w", justify="left", wraplength=480
+                anchor="w", justify="left", wraplength=500
             ).pack(fill="x", pady=(4, 0))
 
         bottom = tk.Frame(modal, bg="#FFFFFF", pady=8)
@@ -2390,64 +2456,10 @@ class VoiceStickyNoteManager:
         if not text:
             return False
 
-        sync_slide = PredictiveContextSpeechEngine.extract_sync_current_slide_command(text)
-        if sync_slide is not None:
-            self.slide_tracker.set_slide(sync_slide)
-            self._update_slide_badge()
-            self._set_status_safe(f"📑 Synced current slide to Slide #{sync_slide}", "#136DEC")
-            return True
-
-        if PredictiveContextSpeechEngine.extract_show_questions_command(text):
-            self.open_saved_questions_dialog(show_log_behind=True)
-            return True
-
-        if PredictiveContextSpeechEngine.extract_close_log_command(text):
-            self._hide_sticky_window_only()
-            self._set_status_safe("Log closed by voice", "#475569")
-            return True
-
-        if PredictiveContextSpeechEngine.is_exact_focus_word(text):
-            if self.on_focus_word:
-                self.on_focus_word()
-            self._set_status_safe("🔦 Toggled Focus Spotlight ('focus')", "#136DEC")
-            return True
-
-        zoom_pct = PredictiveContextSpeechEngine.extract_zoom_percent_command(text)
-        if zoom_pct is not None and self.on_zoom_percent:
-            self.on_zoom_percent(zoom_pct)
-            self._set_status_safe(f"🔍 Zoom set to {zoom_pct}% by voice", "#136DEC")
-            return True
-
-        zoom_cmd = PredictiveContextSpeechEngine.extract_zoom_mode_command(text)
-        if zoom_cmd and self.on_zoom_command:
-            self.on_zoom_command(zoom_cmd == "unlock")
-            self._set_status_safe(f"🔍 Zoom {zoom_cmd.upper()}ED by voice", "#136DEC")
-            return True
-
-        bm_cmd = PredictiveContextSpeechEngine.extract_bookmark_command(text)
-        if bm_cmd and self.on_bookmark_command:
-            self.on_bookmark_command(bm_cmd)
-            return True
-
-        jump_target = PredictiveContextSpeechEngine.extract_slide_jump_command(text)
-        if jump_target is not None:
-            if self.on_jump_to_slide:
-                self.on_jump_to_slide(jump_target)
-            if show_window:
-                self._show_window()
-            self._update_slide_badge()
-            self._set_status_safe(f"🎯 Jumped to Slide {jump_target}! (Mic still ON)", "#136DEC")
-
-            stamp = time_override or time.strftime("%H:%M:%S")
-            self._append_timeline_event("jump", jump_target, stamp, f"Jumped to Slide {jump_target}")
-            if self.notes_text_widget is not None and self.notes_text_widget.winfo_exists():
-                if self.notes_text_widget.get("1.0", tk.END).strip():
-                    self.notes_text_widget.insert(tk.END, "\n")
-                self.notes_text_widget.insert(tk.END, f"[{stamp}] ", "header_tag")
-                self.notes_text_widget.insert(tk.END, f" 🎯 JUMPED TO SLIDE {jump_target} ", "cmd_tag")
-                self.notes_text_widget.insert(tk.END, "\n")
-                self.notes_text_widget.see(tk.END)
-            return True
+        now_mono = time.perf_counter()
+        if self._pending_qa_capture and now_mono > self._pending_qa_deadline:
+            self._pending_qa_capture = False
+            self._pending_qa_deadline = 0.0
 
         stamp = time_override or time.strftime("%H:%M:%S")
         win_t = self.os_dispatcher._get_active_window_title() if self.os_dispatcher else ""
@@ -2456,26 +2468,121 @@ class VoiceStickyNoteManager:
         target_s = max(1, int(slide_override if slide_override is not None else s_num))
         slide_label = f"Slide {target_s}" if slide_override is not None else f"Slide {s_num}: {s_title}"
 
-        if self._pending_qa_capture:
-            self._pending_qa_capture = False
-            return self.park_question_on_current_slide(text, slide_override=target_s, show_window=show_window)
-
-        low_trigger_only = re.sub(r"[^\w\s]", "", text.lower()).strip()
-        if low_trigger_only in {"save question", "safe question", "save a question", "park question", "park this question", "question for later"}:
-            self._pending_qa_capture = True
-            self._set_status_safe("📌 Listening for question to park...", "#6D28D9")
-            return True
-
         parked_q = PredictiveContextSpeechEngine.extract_park_qa_command(text)
         if parked_q:
-            return self.park_question_on_current_slide(parked_q, slide_override=target_s, show_window=show_window)
+            self._pending_qa_capture = False
+            self._pending_qa_deadline = 0.0
+            self._schedule_delayed_command(lambda pq=parked_q, ts=target_s, sw=show_window: (
+                self.park_question_on_current_slide(pq, slide_override=ts, show_window=sw)
+            ))
+            return True
+
+        has_other_cmd = (
+            PredictiveContextSpeechEngine.extract_close_log_command(text)
+            or PredictiveContextSpeechEngine.extract_show_questions_command(text)
+            or PredictiveContextSpeechEngine.extract_sync_current_slide_command(text) is not None
+            or PredictiveContextSpeechEngine.extract_slide_jump_command(text) is not None
+        )
+        if self._pending_qa_capture and not has_other_cmd:
+            self._pending_qa_capture = False
+            self._pending_qa_deadline = 0.0
+            return self.park_question_on_current_slide(text, slide_override=target_s, show_window=show_window)
+
+        sync_slide = PredictiveContextSpeechEngine.extract_sync_current_slide_command(text)
+        if sync_slide is not None:
+            self._pending_qa_capture = False
+            self._schedule_delayed_command(lambda s=sync_slide: (
+                self.slide_tracker.set_slide(s),
+                self._update_slide_badge(),
+                self._set_status_safe(f"📑 Synced current slide to Slide #{s}", "#136DEC"),
+            ))
+            return True
+
+        if PredictiveContextSpeechEngine.extract_show_questions_command(text):
+            self._pending_qa_capture = False
+            self._schedule_delayed_command(lambda: self.open_saved_questions_dialog(show_log_behind=True))
+            return True
+
+        if PredictiveContextSpeechEngine.extract_close_log_command(text):
+            self._pending_qa_capture = False
+            self._schedule_delayed_command(lambda: (
+                self._hide_sticky_window_only(),
+                self._set_status_safe("Log closed by voice", "#475569"),
+            ))
+            return True
+
+        if PredictiveContextSpeechEngine.is_exact_focus_word(text):
+            self._schedule_delayed_command(lambda: (
+                self.on_focus_word() if self.on_focus_word else None,
+                self._set_status_safe("🔦 Toggled Focus Spotlight ('focus')", "#136DEC"),
+            ))
+            return True
+
+        zoom_pct = PredictiveContextSpeechEngine.extract_zoom_percent_command(text)
+        if zoom_pct is not None and self.on_zoom_percent:
+            self._schedule_delayed_command(lambda zp=zoom_pct: (
+                self.on_zoom_percent(zp),
+                self._set_status_safe(f"🔍 Zoom set to {zp}% by voice", "#136DEC"),
+            ))
+            return True
+
+        zoom_cmd = PredictiveContextSpeechEngine.extract_zoom_mode_command(text)
+        if zoom_cmd and self.on_zoom_command:
+            self._schedule_delayed_command(lambda zc=zoom_cmd: (
+                self.on_zoom_command(zc == "unlock"),
+                self._set_status_safe(f"🔍 Zoom {zc.upper()}ED by voice", "#136DEC"),
+            ))
+            return True
+
+        bm_cmd = PredictiveContextSpeechEngine.extract_bookmark_command(text)
+        if bm_cmd and self.on_bookmark_command:
+            self._schedule_delayed_command(lambda bc=bm_cmd: self.on_bookmark_command(bc))
+            return True
+
+        jump_target = PredictiveContextSpeechEngine.extract_slide_jump_command(text)
+        if jump_target is not None:
+            def _do_jump(jt=jump_target, sw=show_window, st=stamp):
+                if self.on_jump_to_slide:
+                    self.on_jump_to_slide(jt)
+                if sw:
+                    self._show_window()
+                self._update_slide_badge()
+                self._set_status_safe(f"🎯 Jumped to Slide {jt}! (Mic still ON)", "#136DEC")
+                self._append_timeline_event("jump", jt, st, f"Jumped to Slide {jt}")
+                if self.notes_text_widget is not None and self.notes_text_widget.winfo_exists():
+                    if self.notes_text_widget.get("1.0", tk.END).strip():
+                        self.notes_text_widget.insert(tk.END, "\n")
+                    self.notes_text_widget.insert(tk.END, f"[{st}] ", "header_tag")
+                    self.notes_text_widget.insert(tk.END, f" 🎯 JUMPED TO SLIDE {jt} ", "cmd_tag")
+                    self.notes_text_widget.insert(tk.END, "\n")
+                    self.notes_text_widget.see(tk.END)
+
+            self._schedule_delayed_command(_do_jump)
+            return True
+
+        low_trigger_only = re.sub(r"[^\w\s]", "", PredictiveContextSpeechEngine.normalize_raw_transcript(text).lower()).strip()
+        if low_trigger_only in {
+            "save question", "safe question", "save a question",
+            "park question", "park this question", "question for later"
+        }:
+            self._pending_qa_capture = True
+            self._pending_qa_deadline = time.perf_counter() + self.QA_FOLLOWUP_WAIT_SEC
+            self._set_status_safe(
+                f"📌 'Save question' heard — speak your question ({self.QA_FOLLOWUP_WAIT_SEC:.1f}s window)...",
+                "#6D28D9",
+            )
+            return True
 
         star_cmd = PredictiveContextSpeechEngine.extract_star_slide_command(text)
         if star_cmd == "STAR":
-            self.toggle_star_current_slide(slide_override=target_s, force_true=True, show_window=show_window)
+            self._schedule_delayed_command(lambda ts=target_s, sw=show_window: (
+                self.toggle_star_current_slide(slide_override=ts, force_true=True, show_window=sw)
+            ))
             return True
         elif star_cmd == "UNSTAR":
-            self.toggle_star_current_slide(slide_override=target_s, force_false=True, show_window=show_window)
+            self._schedule_delayed_command(lambda ts=target_s, sw=show_window: (
+                self.toggle_star_current_slide(slide_override=ts, force_false=True, show_window=sw)
+            ))
             return True
 
         seg = self.kb.record_spoken_segment(target_s, text, timestamp=stamp)
@@ -2980,6 +3087,13 @@ class VoiceStickyNoteManager:
     def stop_continuous_listening(self):
         self.is_listening = False
         self._pending_qa_capture = False
+        self._pending_qa_deadline = 0.0
+        if self._pending_cmd_job is not None:
+            try:
+                self.root.after_cancel(self._pending_cmd_job)
+            except Exception:
+                pass
+            self._pending_cmd_job = None
         if self.note_win is not None and self.note_win.winfo_exists():
             if self.toggle_rec_btn is not None and self.toggle_rec_btn.winfo_exists():
                 self.toggle_rec_btn.configure(text=" 🎙️ Start Mic ", bg="#16A34A")
@@ -3020,12 +3134,12 @@ class VoiceStickyNoteManager:
                     prompt_str = "Live presentation speech and commands: focus, zoom 100, zoom 200, bookmark slide, return slide, star slide, unstar slide, save question, show questions, open log, close log."
                     segments, _ = self.whisper_model.transcribe(
                         audio_np,
-                        beam_size=5,
-                        best_of=5,
+                        beam_size=3,
+                        best_of=3,
                         temperature=0.0,
                         language="en",
                         vad_filter=True,
-                        vad_parameters=dict(min_silence_duration_ms=450),
+                        vad_parameters=dict(min_silence_duration_ms=400),
                         condition_on_previous_text=False,
                         initial_prompt=prompt_str,
                     )
@@ -3079,8 +3193,8 @@ class VoiceStickyNoteManager:
         r.energy_threshold = 200
         r.dynamic_energy_threshold = True
         r.dynamic_energy_adjustment_damping = 0.15
-        r.pause_threshold = 1.00
-        r.non_speaking_duration = 0.45
+        r.pause_threshold = 0.85
+        r.non_speaking_duration = 0.40
 
         stream_opened = threading.Event()
         open_error = [None]
@@ -3096,7 +3210,7 @@ class VoiceStickyNoteManager:
                         s_num, deck, s_title = self.slide_tracker.get_live_slide_info(win_t)
                         stamp = time.strftime("%H:%M:%S")
                         try:
-                            audio_data = r.listen(source, timeout=0.8, phrase_time_limit=28.0)
+                            audio_data = r.listen(source, timeout=0.6, phrase_time_limit=28.0)
                             if not self.is_listening:
                                 break
                             q_size = self._audio_queue.qsize()
@@ -3156,6 +3270,22 @@ class VoiceStickyNoteManager:
 # ==============================================================================
 class IPCConfigManager:
     DEFAULT_ROI = [0.16, 0.10, 0.84, 0.90]
+    DEFAULT_HOLD_DURATIONS = {
+        "palm_hold_duration": 1.20,
+        "draw_arm_duration": 0.25,
+        "undo_hold_duration": 0.90,
+        "zoom_lock_hold_duration": 0.85,
+        "star_hold_duration": 0.65,
+        "thumb_hold_duration": 0.85,
+    }
+    HOLD_BOUNDS = {
+        "palm_hold_duration": (0.30, 4.00, 1.20),
+        "draw_arm_duration": (0.05, 2.00, 0.25),
+        "undo_hold_duration": (0.30, 3.50, 0.90),
+        "zoom_lock_hold_duration": (0.30, 3.50, 0.85),
+        "star_hold_duration": (0.25, 3.50, 0.65),
+        "thumb_hold_duration": (0.30, 3.50, 0.85),
+    }
 
     DEFAULT_CONFIG = {
         "camera_enabled": True,
@@ -3176,6 +3306,12 @@ class IPCConfigManager:
         "enable_voice_notes": True,
         "enable_slideshow_launch": True,
         "spotlight_enabled": False,
+        "palm_hold_duration": 1.20,
+        "draw_arm_duration": 0.25,
+        "undo_hold_duration": 0.90,
+        "zoom_lock_hold_duration": 0.85,
+        "star_hold_duration": 0.65,
+        "thumb_hold_duration": 0.85,
         "active_tab": "live",
         "gesture_mappings": {
             "Right Swipe": "Right Arrow",
@@ -3202,6 +3338,17 @@ class IPCConfigManager:
         self.state = self.load()
         self.last_sync_time = time.time()
 
+    @classmethod
+    def sanitize_hold_duration(cls, key, raw_val):
+        min_v, max_v, fallback = cls.HOLD_BOUNDS.get(key, (0.05, 5.00, 1.00))
+        try:
+            num = float(raw_val)
+            if not math.isfinite(num):
+                return fallback
+            return round(float(np.clip(num, min_v, max_v)), 2)
+        except Exception:
+            return fallback
+
     def load(self):
         self.had_load_error = False
         if not os.path.exists(self.filepath):
@@ -3212,13 +3359,16 @@ class IPCConfigManager:
                 data = json.load(f)
             if not isinstance(data, dict):
                 raise ValueError("Root JSON is not an object")
-            
+
             merged = self.DEFAULT_CONFIG.copy()
             merged.update(data)
 
             merged["min_detection_confidence"] = float(np.clip(float(merged.get("min_detection_confidence", 0.60)), 0.10, 1.00))
             merged["lighting_sensitivity"] = float(np.clip(float(merged.get("lighting_sensitivity", 0.50)), 0.00, 1.00))
             merged["swipe_cooldown"] = float(np.clip(float(merged.get("swipe_cooldown", 1.25)), 0.30, 5.00))
+
+            for h_key, h_def in self.DEFAULT_HOLD_DURATIONS.items():
+                merged[h_key] = self.sanitize_hold_duration(h_key, merged.get(h_key, h_def))
 
             if "gesture_mappings" not in data:
                 merged["gesture_mappings"] = self.DEFAULT_CONFIG["gesture_mappings"].copy()
@@ -3229,7 +3379,7 @@ class IPCConfigManager:
 
                 if merged["gesture_mappings"].get("Open Palm") == "Key B":
                     merged["gesture_mappings"]["Open Palm"] = "Engine Toggle"
-            
+
             if "gesture_states" not in data:
                 merged["gesture_states"] = self.DEFAULT_CONFIG["gesture_states"].copy()
             else:
@@ -3263,7 +3413,7 @@ class IPCConfigManager:
             self.state = self.load()
             self.last_sync_time = time.time()
         return self.state
-
+    
 # ==============================================================================
 # 3. OS KEYBOARD & SLIDE DISPATCHER SECTION
 # ==============================================================================
@@ -4290,12 +4440,45 @@ class WaveSettingsAndManualMixin:
     ]
 
     VOICE_MANUAL_ITEMS = [
-        ("'focus' / 'spotlight'", "Dims around your drawn ink or screen center; say again to turn off.", "Spotlight Dim"),
-        ("'zoom 100' / 'zoom 200' / 'unlock zoom'", "Sets zoom level directly or unlocks/locks pinch-to-zoom.", "Slide Zoom"),
-        ("'bookmark slide' / 'return slide'", "Pins the current slide or jumps back to your pinned slide.", "Pin Queue"),
-        ("'star slide' / 'unstar'", "Marks the current slide as important and saves a slide picture.", "Star Slide"),
-        ("'save question <text>' / 'show questions'", "Saves an audience question for later or opens saved questions.", "Q&A Parking Lot"),
-        ("'open log' / 'close log'", "Opens or hides the live session notes window.", "Session Log"),
+        (
+            "'focus' / 'spotlight'",
+            "Instant once spoken while mic is ON (no hold timer). Dims around drawn ink or screen center; say again to turn off.",
+            "Spotlight Dim",
+        ),
+        (
+            "'zoom 100' / 'zoom 200' / 'unlock zoom'",
+            "Instant once spoken while mic is ON (no hold timer). Sets zoom percentage directly or unlocks/locks pinch-to-zoom.",
+            "Slide Zoom",
+        ),
+        (
+            "'bookmark slide' / 'return slide'",
+            "Instant once spoken while mic is ON (no hold timer). Pins the current slide or jumps back to your pinned slide.",
+            "Pin Queue",
+        ),
+        (
+            "'star slide' / 'unstar'",
+            "Instant once spoken while mic is ON (no hold timer). Marks the current slide as important and saves a slide picture.",
+            "Star Slide",
+        ),
+        (
+            "'save question <text>' / 'show questions'",
+            "Instant once spoken while mic is ON (no hold timer). Saying 'save question' alone waits for your next spoken question; 'show questions' opens saved Q&A.",
+            "Q&A Parking Lot",
+        ),
+        (
+            "'open log' / 'close log'",
+            "Instant once spoken while mic is ON (no hold timer). Opens or hides the live session notes window.",
+            "Session Log",
+        ),
+    ]
+
+    HOLD_DURATION_CONTROLS = [
+        ("palm_hold_duration", "Open Palm Hold (Pause + Ink)", 0.30, 4.00, 0.05, 1.20),
+        ("draw_arm_duration", "Index Finger Arm Hold (Air-Draw)", 0.05, 2.00, 0.05, 0.25),
+        ("undo_hold_duration", "3-Finger Hold (Undo Stroke)", 0.30, 3.50, 0.05, 0.90),
+        ("zoom_lock_hold_duration", "4-Finger Hold (Lock / Unlock Zoom)", 0.30, 3.50, 0.05, 0.85),
+        ("star_hold_duration", "Pinky Hold (Star + Slide Pic)", 0.25, 3.50, 0.05, 0.65),
+        ("thumb_hold_duration", "Thumbs Up Hold (Slideshow)", 0.30, 3.50, 0.05, 0.85),
     ]
 
     # Exact 1-20 reference for LightLiveP.png / DarkLiveP.png
@@ -4336,9 +4519,9 @@ class WaveSettingsAndManualMixin:
                 ("1", "Start Mic", "Starts or stops voice recording for spoken notes and voice commands."),
                 ("2", "Review & Share", "Opens popup D (Traceable Session Review & Share) to review your session log, copy a summary, or save/open in browser."),
                 ("3", "Star Slide", "Marks the current slide as important and saves a slide picture."),
-                ("4", "Starred List", "Opens popup E (Starred Important Slides) to view starred slides and jump back to them."),
+                ("4", "Starred List", "Opens popup E (Starred Important Slides) to view starred slides and their captured slide pictures."),
                 ("5", "+ Park Q&A", "Opens popup C (Park Audience Question) so you can type and park an audience question for the current slide."),
-                ("6", "Saved Q&A", "Opens popup B (Saved Audience Questions) to view all saved audience questions and jump to their slides."),
+                ("6", "Saved Q&A", "Opens popup B (Saved Audience Questions) to view all saved audience questions in order."),
                 ("7", "Actions", "Quick action buttons for Pin Slide, Return Next, Zoom 150%, and Zoom 100%."),
                 ("8", "Live Session Log Area", "Displays your chronological live session notes, timestamps, slide tags, and captured items."),
                 ("9", "Add / Clear Input", "Type a note yourself and click Add to append it, or click Clear to clear the log."),
@@ -4379,8 +4562,8 @@ class WaveSettingsAndManualMixin:
             360,
             [
                 ("E", "Starred Slides Window", "Opened from Live Session Log button 4 (Starred List) to review slides marked as important."),
-                ("E1", "Slide Info & Spoken Highlights", "Shows the slide info, counts, what was spoken on that slide, and 'Go to Slide →' to jump there."),
-                ("E2", "Export Starred Slides Only", "Opens popup D (Traceable Session Review & Share) filtered to starred slides only."),
+                ("E1", "Slide Info & Spoken Highlights", "Shows the slide number, spoken line/image counts, and what was spoken on that starred slide."),
+                ("E2", "Export Starred Slides Only", "Opens popup D (Traceable Session Review & Share) filtered to starred slides only (including captured slide pictures)."),
             ],
         ),
     ]
@@ -4619,7 +4802,7 @@ class WaveSettingsAndManualMixin:
             d.text((bx0 + 24 * scale, by0 + 14 * scale), "Saved Audience Questions (Q&A)", fill=text_fg, font=f_title)
             cls._draw_badge(d, bx0 + 12 * scale, by0 + 12 * scale, "B", size=18 * scale, font=f_badge)
             d.text((bx0 + 24 * scale, by0 + 66 * scale), "Shows parked audience questions in chronological order", fill="#475569", font=f_norm)
-            d.text((bx0 + 24 * scale, by0 + 88 * scale), "with 'Slide # →' buttons to jump to each slide.", fill="#475569", font=f_norm)
+            d.text((bx0 + 24 * scale, by0 + 88 * scale), "with timestamps and slide numbers.", fill="#475569", font=f_norm)
 
             cx0, cy0, cx1, cy1 = mid_x + 16 * scale, 22 * scale, W - 20 * scale, H - 16 * scale
             d.rounded_rectangle([cx0, cy0, cx1, cy1], radius=8 * scale, fill=card_bg, outline=border_col, width=2)
@@ -4659,14 +4842,12 @@ class WaveSettingsAndManualMixin:
         elif diagram_key == "code_starred_tab":
             ex0, ey0, ex1, ey1 = 24 * scale, 22 * scale, W - 24 * scale, H - 16 * scale
             d.rounded_rectangle([ex0, ey0, ex1, ey1], radius=8 * scale, fill=card_bg, outline=border_col, width=2)
-            d.text((ex0 + 36 * scale, ey0 + 14 * scale), "Starred Slides — Spoken Highlights & Slide Jump", fill=text_fg, font=f_title)
+            d.text((ex0 + 36 * scale, ey0 + 14 * scale), "Starred Slides — Spoken Highlights & Slide Pictures", fill=text_fg, font=f_title)
             cls._draw_badge(d, ex0 + 14 * scale, ey0 + 12 * scale, "E", size=18 * scale, font=f_badge)
 
             d.rounded_rectangle([ex0 + 24 * scale, ey0 + 62 * scale, ex1 - 24 * scale, ey0 + 150 * scale], radius=6 * scale, fill="#FFFBEB", outline="#FDE047", width=2)
             d.text((ex0 + 42 * scale, ey0 + 74 * scale), "Slide #1 • Spoken Lines & Images", fill=text_fg, font=f_bold)
             d.text((ex0 + 42 * scale, ey0 + 102 * scale), "Talked about: spoken highlights & timestamps", fill="#475569", font=f_norm)
-            d.rounded_rectangle([ex1 - 165 * scale, ey0 + 82 * scale, ex1 - 42 * scale, ey0 + 118 * scale], radius=5 * scale, fill="#2563EB")
-            d.text((ex1 - 144 * scale, ey0 + 92 * scale), "Go to Slide →", fill="#FFFFFF", font=f_bold)
             cls._draw_badge(d, ex0 + 24 * scale, ey0 + 62 * scale, "E1", size=17 * scale, font=f_badge)
 
             d.rounded_rectangle([ex0 + 36 * scale, ey1 - 52 * scale, ex0 + 260 * scale, ey1 - 18 * scale], radius=5 * scale, fill="#DC2626")
@@ -4912,6 +5093,16 @@ class WaveSettingsAndManualMixin:
         self.config["min_detection_confidence"] = round(float_val, 2)
         self.ipc_config.save(self.config)
 
+    def _on_hold_duration_change(self, cfg_key, val_lbl_attr, val):
+        clean_val = IPCConfigManager.sanitize_hold_duration(cfg_key, val)
+        val_lbl = getattr(self, val_lbl_attr, None)
+        if val_lbl is not None and val_lbl.winfo_exists():
+            val_lbl.configure(text=f"{clean_val:.2f}s")
+        self.config[cfg_key] = clean_val
+        self.ipc_config.save(self.config)
+        if hasattr(self, "_apply_hold_durations_from_config"):
+            self._apply_hold_durations_from_config()
+
     def _build_vertical_settings_view(self):
         self._stop_manual_animation_loop()
 
@@ -5081,6 +5272,59 @@ class WaveSettingsAndManualMixin:
         )
         self.btn_comp_full.pack(side="left")
         self.btn_comp_full.bind("<Button-1>", lambda e: self._set_model_complexity(1))
+
+        hold_head = tk.Frame(video_card, bg=self.BG_CARD)
+        hold_head.pack(fill="x", pady=(10, 4))
+        hold_title_left = tk.Frame(hold_head, bg=self.BG_CARD)
+        hold_title_left.pack(side="left", fill="x", expand=True)
+        tk.Label(
+            hold_title_left, text="CUSTOM GESTURE HOLD DURATIONS",
+            font=("Segoe UI", 9, "bold"), fg=self.BLUE_PRIMARY, bg=self.BG_CARD
+        ).pack(side="left")
+        self._create_info_badge(
+            hold_title_left,
+            "Custom Gesture Hold Durations",
+            "Sets how long you must hold a gesture pose before it triggers. Lower values trigger faster; higher values help prevent accidental triggers."
+        )
+
+        reset_holds_btn = tk.Label(
+            hold_head, text="↺ Reset Hold Durations", font=("Segoe UI", 8, "bold"),
+            fg=self.SLATE_700, bg=self.PILL_BG, highlightthickness=1, highlightbackground=self.BORDER_LIGHT,
+            padx=10, pady=2, cursor="hand2"
+        )
+        reset_holds_btn.pack(side="right")
+        reset_holds_btn.bind("<Button-1>", lambda e: self.reset_default_hold_durations())
+
+        self._hold_sliders = {}
+        self._hold_val_labels = {}
+        for cfg_key, h_label, min_v, max_v, step_v, def_v in self.HOLD_DURATION_CONTROLS:
+            cur_v = IPCConfigManager.sanitize_hold_duration(cfg_key, self.config.get(cfg_key, def_v))
+            val_attr = f"_hold_lbl_{cfg_key}"
+
+            h_row = tk.Frame(video_card, bg=self.BG_CARD)
+            h_row.pack(fill="x", pady=(2, 0))
+            tk.Label(
+                h_row, text=h_label, font=("Segoe UI", 8, "bold"),
+                fg=self.SLATE_900, bg=self.BG_CARD
+            ).pack(side="left")
+
+            v_lbl = tk.Label(
+                h_row, text=f"{cur_v:.2f}s", font=("Segoe UI", 8, "bold"),
+                fg=self.BLUE_PRIMARY, bg=self.BG_CARD
+            )
+            v_lbl.pack(side="right")
+            setattr(self, val_attr, v_lbl)
+            self._hold_val_labels[cfg_key] = v_lbl
+
+            h_slider = tk.Scale(
+                video_card, from_=min_v, to=max_v, resolution=step_v, orient="horizontal",
+                showvalue=False, bg=self.BG_CARD, highlightthickness=0,
+                troughcolor=self.PILL_BG, fg=self.BLUE_PRIMARY,
+                command=lambda v, k=cfg_key, va=val_attr: self._on_hold_duration_change(k, va, v)
+            )
+            h_slider.set(cur_v)
+            h_slider.pack(fill="x", pady=(0, 4))
+            self._hold_sliders[cfg_key] = h_slider
 
         tk.Label(
             video_card, text="ENVIRONMENT & DETECTION CALIBRATION",
@@ -5488,7 +5732,7 @@ class WaveSettingsAndManualMixin:
     @classmethod
     def _get_dynamic_row_description(cls, gesture_name, mapped_val):
         if gesture_name == "Open Palm":
-            return "Pause Engine & Wipe+Save Ink — Hold Open Palm (1.2s) to toggle recognition"
+            return "Pause Engine & Wipe+Save Ink — Hold Open Palm to toggle recognition"
         if gesture_name == "Pinch In / Out":
             return "Zoom Slide — Unlock first (4-finger hold / button / 'Unlock zoom'), then Pinch or say 'Zoom 200'"
 
@@ -5502,7 +5746,7 @@ class WaveSettingsAndManualMixin:
                 return f"Custom Action ({mapped_val}) — Fires once per swipe (return hand to center to re-arm)"
 
         if "draw" in low or "key l" in low or low == "l":
-            return "Air-Draw & Laser — Hold pointer finger up (0.25s) to draw; fold/hide finger to stop"
+            return "Air-Draw & Laser — Hold pointer finger to arm drawing; fold/hide finger to stop"
         elif "right" in low:
             return "Next Slide — Triggers Right Arrow shortcut"
         elif "left" in low:
@@ -5565,9 +5809,9 @@ class WaveDesktopApp(WaveSettingsAndManualMixin):
     DESCRIPTIONS = {
         "Right Swipe": ("Next Slide — Fires once per swipe (auto-scaled for 5m-10m+ range)", "→ Right Arrow", "→ Right Arrow"),
         "Left Swipe": ("Previous Slide — Fires once per swipe (auto-scaled for 5m-10m+ range)", "← Left Arrow", "← Left Arrow"),
-        "Open Palm": ("Pause Engine & Wipe+Save Ink — Hold Open Palm (1.2s) to toggle engine", "⏸ Engine Toggle", "⏸ Engine Toggle"),
+        "Open Palm": ("Pause Engine & Wipe+Save Ink — Hold Open Palm to toggle engine", "⏸ Engine Toggle", "⏸ Engine Toggle"),
         "Pinch In / Out": ("Zoom Slide — Unlock first (4-finger hold / button / 'Unlock zoom'), then Pinch or say 'Zoom 200'", "⊕ Ctrl + / -", "⊕ Ctrl + / -"),
-        "Index Finger Point": ("Air-Draw Annotation — Hold pointer finger up (0.25s) to draw; fold/hide finger to stop", "✏️ Air-Draw Pen", "✏️ Air-Draw Pen")
+        "Index Finger Point": ("Air-Draw Annotation — Hold pointer finger to arm drawing; fold/hide finger to stop", "✏️ Air-Draw Pen", "✏️ Air-Draw Pen")
     }
 
     THEMES = {
@@ -5656,6 +5900,7 @@ class WaveDesktopApp(WaveSettingsAndManualMixin):
         self.frame_count = 0
         self.cached_landmarks = None
         self.cached_hand_score = 0.0
+        self.cached_second_hand_ignored = False
 
         self.palm_hold_start = 0.0
         self.PALM_HOLD_DURATION = 1.2
@@ -5715,6 +5960,7 @@ class WaveDesktopApp(WaveSettingsAndManualMixin):
 
         self._build_navbar()
         self._build_views()
+        self._apply_hold_durations_from_config()
         self._apply_accessibility_profile()
         self._bind_shortcuts()
 
@@ -5724,6 +5970,53 @@ class WaveDesktopApp(WaveSettingsAndManualMixin):
         self.apply_theme(start_theme)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.update_loop()
+
+    def _sync_hold_duration_ui(self):
+        if hasattr(self, "_hold_sliders"):
+            for k, v in IPCConfigManager.DEFAULT_HOLD_DURATIONS.items():
+                cur_v = IPCConfigManager.sanitize_hold_duration(k, self.config.get(k, v))
+                slider = self._hold_sliders.get(k)
+                if slider is not None and slider.winfo_exists():
+                    slider.set(cur_v)
+                lbl = getattr(self, "_hold_val_labels", {}).get(k)
+                if lbl is not None and lbl.winfo_exists():
+                    lbl.configure(text=f"{cur_v:.2f}s")
+
+    def _apply_hold_durations_from_config(self):
+        tremor_on = bool(self.config.get("accessibility_tremor_filter", False))
+        scale = 1.40 if tremor_on else 1.0
+        self.PALM_HOLD_DURATION = round(
+            IPCConfigManager.sanitize_hold_duration("palm_hold_duration", self.config.get("palm_hold_duration")) * scale,
+            2,
+        )
+        self.DRAW_ARM_DURATION = round(
+            IPCConfigManager.sanitize_hold_duration("draw_arm_duration", self.config.get("draw_arm_duration")) * scale,
+            2,
+        )
+        self.UNDO_HOLD_DURATION = round(
+            IPCConfigManager.sanitize_hold_duration("undo_hold_duration", self.config.get("undo_hold_duration")) * scale,
+            2,
+        )
+        self.ZOOM_LOCK_HOLD_DURATION = round(
+            IPCConfigManager.sanitize_hold_duration("zoom_lock_hold_duration", self.config.get("zoom_lock_hold_duration")) * scale,
+            2,
+        )
+        self.STAR_HOLD_DURATION = round(
+            IPCConfigManager.sanitize_hold_duration("star_hold_duration", self.config.get("star_hold_duration")) * scale,
+            2,
+        )
+        self.THUMB_HOLD_DURATION = round(
+            IPCConfigManager.sanitize_hold_duration("thumb_hold_duration", self.config.get("thumb_hold_duration")) * scale,
+            2,
+        )
+
+    def reset_default_hold_durations(self):
+        for k, v in IPCConfigManager.DEFAULT_HOLD_DURATIONS.items():
+            self.config[k] = float(v)
+        self.ipc_config.save(self.config)
+        self._apply_hold_durations_from_config()
+        self._sync_hold_duration_ui()
+        self._reset_all_gesture_holds()
 
     def _get_calibration_sample(self):
         _, frame, _, _ = self.cam_stream.read()
@@ -5741,16 +6034,13 @@ class WaveDesktopApp(WaveSettingsAndManualMixin):
             self.draw_x_ema.alpha = 0.16
             self.draw_y_ema.alpha = 0.16
             self.live_conf_ema.alpha = 0.20
-            self.PALM_HOLD_DURATION = 1.75
             self.PEACE_HOLD_DURATION = 1.65
-            self.THUMB_HOLD_DURATION = 1.75
         else:
             self.draw_x_ema.alpha = 0.45
             self.draw_y_ema.alpha = 0.45
             self.live_conf_ema.alpha = 0.40
-            self.PALM_HOLD_DURATION = 1.20
-            self.PEACE_HOLD_DURATION = 1.10
-            self.THUMB_HOLD_DURATION = 1.20
+            self.PEACE_HOLD_DURATION = 1.00
+        self._apply_hold_durations_from_config()
 
     def _on_calibration_changed(self):
         self.config = self.ipc_config.state
@@ -5833,6 +6123,7 @@ class WaveDesktopApp(WaveSettingsAndManualMixin):
             child.destroy()
         self._build_vertical_settings_view()
 
+        self._apply_hold_durations_from_config()
         self._sync_camera_ui(bool(self.config.get("camera_enabled", True)))
         self._sync_engine_ui(bool(self.config.get("recognition_enabled", True)))
         self._sync_spotlight_ui(bool(self.config.get("spotlight_enabled", False)))
@@ -6594,8 +6885,11 @@ class WaveDesktopApp(WaveSettingsAndManualMixin):
         self.config["camera_enabled"] = new_cam_state
         self.ipc_config.save(self.config)
         self.cam_stream.set_camera_enabled(new_cam_state)
+        if hasattr(self, "async_tracker") and hasattr(self.async_tracker, "reset_primary_hand_lock"):
+            self.async_tracker.reset_primary_hand_lock()
         self.cached_landmarks = None
         self.cached_hand_score = 0.0
+        self.cached_second_hand_ignored = False
         self._reset_all_gesture_holds()
         self.cam_off_rendered = False
         self._sync_camera_ui(new_cam_state)
@@ -6655,6 +6949,8 @@ class WaveDesktopApp(WaveSettingsAndManualMixin):
         self.config[key] = new_val
         self.ipc_config.save(self.config)
         label_widget.configure(image=self.assets["toggle_on"] if new_val else self.assets["toggle_off"])
+        if key == "accessibility_tremor_filter":
+            self._apply_accessibility_profile()
 
     @staticmethod
     def _format_keycode_badge(gesture, mapped_val):
@@ -6773,7 +7069,12 @@ class WaveDesktopApp(WaveSettingsAndManualMixin):
         self.config["gesture_mappings"] = IPCConfigManager.DEFAULT_CONFIG["gesture_mappings"].copy()
         self.config["gesture_states"] = IPCConfigManager.DEFAULT_CONFIG["gesture_states"].copy()
         self.config["roi_bounds"] = list(IPCConfigManager.DEFAULT_ROI)
+        for k, v in IPCConfigManager.DEFAULT_HOLD_DURATIONS.items():
+            self.config[k] = v
         self.ipc_config.save(self.config)
+        self._apply_hold_durations_from_config()
+        self._sync_hold_duration_ui()
+
         for g, widgets in self.row_widgets.items():
             mapped_val = self.config["gesture_mappings"][g]
             widgets["badge"].configure(text=self._format_keycode_badge(g, mapped_val))
@@ -6847,6 +7148,7 @@ class WaveDesktopApp(WaveSettingsAndManualMixin):
                 prev_tab = self.config.get("active_tab", "live")
                 self.config = self.ipc_config.poll_if_needed(interval=2.0)
                 self.config["active_tab"] = prev_tab
+                self._apply_hold_durations_from_config()
 
             cam_on = self.config.get("camera_enabled", True)
             is_live_tab = (self.config.get("active_tab", "live") == "live")
@@ -6870,7 +7172,17 @@ class WaveDesktopApp(WaveSettingsAndManualMixin):
                 recognition_on = bool(self.config.get("recognition_enabled", True))
                 self._sync_engine_ui(recognition_on)
 
-                self.cached_landmarks, self.cached_hand_score, mean_lat = self.async_tracker.get_latest()
+                if hasattr(self.async_tracker, "get_tracking_state"):
+                    (
+                        self.cached_landmarks,
+                        self.cached_hand_score,
+                        mean_lat,
+                        self.cached_second_hand_ignored,
+                    ) = self.async_tracker.get_tracking_state()
+                else:
+                    self.cached_landmarks, self.cached_hand_score, mean_lat = self.async_tracker.get_latest()
+                    self.cached_second_hand_ignored = False
+
                 now_time = time.time()
 
                 if hasattr(self, "personalization_engine"):
@@ -6947,7 +7259,8 @@ class WaveDesktopApp(WaveSettingsAndManualMixin):
 
                     if in_presenter_roi:
                         self.pill_hand_dot.configure(fg=self.BLUE_PRIMARY)
-                        self.pill_hand_val.configure(text=f" DETECTED ({self.cached_hand_score * 100:.0f}%)")
+                        hand_suffix = " | 2ND HAND IGNORED" if self.cached_second_hand_ignored else ""
+                        self.pill_hand_val.configure(text=f" DETECTED ({self.cached_hand_score * 100:.0f}%){hand_suffix}")
                     else:
                         self.pill_hand_dot.configure(fg=self.AMBER_TEXT)
                         self.pill_hand_val.configure(text=" OUTSIDE ROI")
@@ -7338,7 +7651,7 @@ class WaveDesktopApp(WaveSettingsAndManualMixin):
                                     else:
                                         self.peace_hold_start = 0.0
 
-                                    thumb_hold_req = 0.65 if palm_scale_now < 0.115 else self.THUMB_HOLD_DURATION
+                                    thumb_hold_req = min(self.THUMB_HOLD_DURATION, 0.65) if palm_scale_now < 0.115 else self.THUMB_HOLD_DURATION
                                     if is_thumbs_up and not self.vision_engine.thumb_latched and (now_time - self.last_thumb_trigger_time) > 2.0:
                                         if self.thumb_hold_start == 0.0:
                                             self.thumb_hold_start = now_time
@@ -7425,10 +7738,15 @@ class WaveDesktopApp(WaveSettingsAndManualMixin):
                     else:
                         overlay_text = self.direction_banner_text
 
+                    if hand_detected and self.cached_second_hand_ignored and not overlay_text.endswith("2ND HAND IGNORED)"):
+                        overlay_text = f"{overlay_text}  [2ND HAND IGNORED]"
+
                     if not recognition_on:
                         overlay_color = (60, 60, 235)
                     elif hand_detected and not in_presenter_roi:
                         overlay_color = (0, 165, 255)
+                    elif hand_detected and self.cached_second_hand_ignored:
+                        overlay_color = (0, 200, 255)
                     else:
                         overlay_color = (50, 235, 50)
 
