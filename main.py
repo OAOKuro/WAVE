@@ -4274,11 +4274,1277 @@ class GraphicsFactory:
 
         return ImageTk.PhotoImage(img.resize((size, size), Image.Resampling.LANCZOS))
 
+# ==============================================================================
+# 8. SETTINGS VIEW, CALIBRATION CONTROLS & USER MANUAL MIXIN
+# ==============================================================================
+class WaveSettingsAndManualMixin:
+    GESTURE_MANUAL_ITEMS = [
+        ("swipe_lr", "Swipe Left / Right", "Motion", "Slide your hand sideways left or right across the camera.", "Prev / Next Slide"),
+        ("open_palm", "Hold Open Palm", "Hold 1.2s", "Open all 5 fingers and hold steady to pause/resume & save ink.", "Pause + Save Ink"),
+        ("index_draw", "Hold Index Finger", "Hold 0.25s", "Point index finger up to draw ink; curl or lower finger to stop.", "Air-Draw Pen"),
+        ("three_undo", "Hold 3 Fingers", "Hold 0.9s", "Hold 3 fingers up with pinky folded to undo your last line.", "Undo Last Stroke"),
+        ("four_zoom", "Hold 4 Fingers", "Hold 0.85s", "Hold 4 fingers up with thumb tucked to lock or unlock zoom.", "Lock / Unlock Zoom"),
+        ("pinky_star", "Hold Pinky", "Hold 0.65s", "Hold only the pinky finger up to star/unstar & snap the slide.", "Star + Slide Pic"),
+        ("peace_mic", "Hold Peace Sign (✌️)", "Hold ~1.0s", "Spread 2 fingers in a V shape to turn the mic ON or OFF.", "Mic ON / OFF"),
+        ("thumbs_up", "Hold Thumbs Up (👍)", "Hold 0.85s", "Make a fist with thumb pointing up to toggle slideshow mode.", "Slideshow / Esc"),
+    ]
+
+    VOICE_MANUAL_ITEMS = [
+        ("'focus' / 'spotlight'", "Dims around your drawn ink or screen center; say again to turn off.", "Spotlight Dim"),
+        ("'zoom 100' / 'zoom 200' / 'unlock zoom'", "Sets zoom level directly or unlocks/locks pinch-to-zoom.", "Slide Zoom"),
+        ("'bookmark slide' / 'return slide'", "Pins the current slide or jumps back to your pinned slide.", "Pin Queue"),
+        ("'star slide' / 'unstar'", "Marks the current slide as important and saves a slide picture.", "Star Slide"),
+        ("'save question <text>' / 'show questions'", "Saves an audience question for later or opens saved questions.", "Q&A Parking Lot"),
+        ("'open log' / 'close log'", "Opens or hides the live session notes window.", "Session Log"),
+    ]
+
+    # Exact 1-20 reference for LightLiveP.png / DarkLiveP.png
+    LIVE_SCREEN_ALL_REFERENCE = [
+        ("1", "Navigation Tabs", "Switches between 'Live Presentation' and 'Settings & Keybinds'."),
+        ("2", "Camera Active Status", "Shows whether your webcam is running and displays the live camera FPS."),
+        ("3", "Engine Toggle", "Turns the gesture recognition engine ON or OFF—when ON, WAVE reads hand gestures to trigger actions; when OFF, hand gesture actions pause without closing your view."),
+        ("4", "Theme Toggle", "Switches the screen between Light mode (LightLiveP.png) and Dark mode (DarkLiveP.png)."),
+        ("5", "Camera & Green Status Text", "Shows the live camera feed and status text inside the view so you can see readiness, hand tracking, or hold prompts."),
+        ("6", "Gesture Telemetry Card", "Shows the last recognized gesture, the STANDBY status badge, and the last dispatched action."),
+        ("7", "PIN Pill", "Shows pinned slide numbers in the return queue, or NONE if none are pinned."),
+        ("8", "SLIDE Pill", "Shows the current slide number being tracked."),
+        ("9", "HAND Pill", "Shows whether a hand is detected in the camera view, or NONE if no hand is seen."),
+        ("10", "MODE Pill", "Shows whether gesture recognition mode is currently ON or OFF."),
+        ("11", "Pause", "Temporarily pauses or resumes gesture actions so casual hand movement while speaking does not trigger commands."),
+        ("12", "Cam Off / On", "Turns the webcam feed ON or OFF."),
+        ("13", "Zoom ON / Off", "Toggles slide zoom lock/active state so you can zoom when needed and avoid accidental zooming."),
+        ("14", "Mic", "Starts or stops microphone recording for spoken notes and voice commands."),
+        ("15", "Session Log", "Opens or hides the yellow floating Live Session Log window (A)."),
+        ("16", "Spot", "Turns the spotlight overlay on or off to highlight a focus area."),
+        ("17", "Pin", "Pins the current slide to return to later, or jumps back to a pinned slide."),
+        ("18", "Undo", "Removes your last drawn stroke."),
+        ("19", "CONF", "Shows how confident WAVE was in recognizing your last gesture."),
+        ("20", "FPS, LAT, ROI, ZOOM", "Shows video frame rate (FPS), processing latency in ms (LAT), focus zone status (ROI), and zoom state (ZOOM)."),
+    ]
+
+    # Grouped in display order: A (1-9) -> B & C -> D (D1-D3) -> E (E1-E2)
+    POPUP_GUIDE_SECTIONS = [
+        (
+            "A",
+            "Live Session Log (A — Callouts 1–9)",
+            "#D97706",
+            "code_live_log",
+            960,
+            420,
+            [
+                ("A", "Live Session Log Window", "The yellow floating log window opened from 'Session Log' (15)."),
+                ("1", "Start Mic", "Starts or stops voice recording for spoken notes and voice commands."),
+                ("2", "Review & Share", "Opens popup D (Traceable Session Review & Share) to review your session log, copy a summary, or save/open in browser."),
+                ("3", "Star Slide", "Marks the current slide as important and saves a slide picture."),
+                ("4", "Starred List", "Opens popup E (Starred Important Slides) to view starred slides and jump back to them."),
+                ("5", "+ Park Q&A", "Opens popup C (Park Audience Question) so you can type and park an audience question for the current slide."),
+                ("6", "Saved Q&A", "Opens popup B (Saved Audience Questions) to view all saved audience questions and jump to their slides."),
+                ("7", "Actions", "Quick action buttons for Pin Slide, Return Next, Zoom 150%, and Zoom 100%."),
+                ("8", "Live Session Log Area", "Displays your chronological live session notes, timestamps, slide tags, and captured items."),
+                ("9", "Add / Clear Input", "Type a note yourself and click Add to append it, or click Clear to clear the log."),
+            ],
+        ),
+        (
+            "B & C",
+            "Saved Audience Questions (B) & Park Audience Question (C)",
+            "#6D28D9",
+            "code_qa_pair",
+            960,
+            250,
+            [
+                ("B", "Saved Audience Questions", "Opened from Live Session Log button 6 (Saved Q&A). Lists saved questions in order or shows how to park one."),
+                ("C", "Park Audience Question", "Opened from Live Session Log button 5 (+ Park Q&A). Type a question or follow-up for the current slide and click OK to save or Cancel to close."),
+            ],
+        ),
+        (
+            "D",
+            "Traceable Session Review & Share (D — Callouts D1–D3)",
+            "#059669",
+            "code_share_tab",
+            960,
+            390,
+            [
+                ("D", "Session Review & Share Window", "Opened from Live Session Log button 2 (Review & Share) to review and export your full session timeline."),
+                ("D1", "Show Starred Slides Only", "Filters the log to show only slides marked as starred."),
+                ("D2", "Session Log Timeline", "Shows the session details and chronological log entries (timestamps, slide numbers, stars, and slide images)."),
+                ("D3", "Copy Summary / Save HTML, PDF, MD / Open in Browser", "Copies the summary to clipboard, saves as HTML, PDF, or Markdown, or opens the recap in your browser."),
+            ],
+        ),
+        (
+            "E",
+            "Starred Important Slides (E — Callouts E1–E2)",
+            "#DC2626",
+            "code_starred_tab",
+            960,
+            360,
+            [
+                ("E", "Starred Slides Window", "Opened from Live Session Log button 4 (Starred List) to review slides marked as important."),
+                ("E1", "Slide Info & Spoken Highlights", "Shows the slide info, counts, what was spoken on that slide, and 'Go to Slide →' to jump there."),
+                ("E2", "Export Starred Slides Only", "Opens popup D (Traceable Session Review & Share) filtered to starred slides only."),
+            ],
+        ),
+    ]
+
+    @classmethod
+    def _load_ui_font(cls, size, bold=False):
+        if os.name == "nt":
+            win_fonts = Path(os.environ.get("WINDIR", "C:\\Windows")) / "Fonts"
+            candidates = [win_fonts / "segoeuib.ttf", win_fonts / "arialbd.ttf"] if bold else [win_fonts / "segoeui.ttf", win_fonts / "arial.ttf"]
+            for fp in candidates:
+                if fp.exists():
+                    try:
+                        return ImageFont.truetype(str(fp), size=size)
+                    except Exception:
+                        pass
+        return ImageFont.load_default()
+
+    @classmethod
+    def _draw_badge(cls, draw, x, y, text, bg_color="#111827", fg_color="#FFFFFF", size=14, font=None):
+        """Helper to draw standardized circular callout badges."""
+        bbox = draw.textbbox((0, 0), text, font=font)
+        tw = bbox[2] - bbox[0]
+        th = bbox[3] - bbox[1]
+        r = max(size, tw + 6, th + 6)
+
+        draw.ellipse([x - r // 2, y - r // 2, x + r // 2, y + r // 2], fill=bg_color, outline="#FFFFFF", width=2)
+        draw.text((x - tw // 2, y - th // 2 - 1), text, fill=fg_color, font=font)
+
+    @classmethod
+    def _resolve_asset_file(cls, filenames):
+        """Checks BUNDLE_DIR/assets and RUNTIME_DIR/assets for any matching filename."""
+        search_dirs = [BUNDLE_DIR / "assets", RUNTIME_DIR / "assets"]
+        for base_dir in search_dirs:
+            for fname in filenames:
+                p = base_dir / fname
+                if p.exists():
+                    return p
+        return None
+
+    @classmethod
+    def _render_live_screen_overview(cls, is_dark=False, width=1100, height=460):
+        """Loads LightLiveP.png or DarkLiveP.png from assets/ first; falls back to code diagram."""
+        target_names = (
+            ["DarkLiveP.png", "DarkLiveP.jpg", "darklivep.png", "darklivep.jpg"]
+            if is_dark
+            else ["LightLiveP.png", "LightLiveP.jpg", "lightlivep.png", "lightlivep.jpg"]
+        )
+        img_path = cls._resolve_asset_file(target_names)
+        if img_path is not None:
+            try:
+                base = Image.open(str(img_path)).convert("RGB")
+                base.thumbnail((width, height), Image.Resampling.LANCZOS)
+                return ImageTk.PhotoImage(base)
+            except Exception:
+                pass
+
+        scale = 2
+        W, H = width * scale, height * scale
+
+        bg_main = "#0F172A" if is_dark else "#F1F5F9"
+        card_bg = "#1E293B" if is_dark else "#FFFFFF"
+        text_fg = "#F8FAFC" if is_dark else "#0F172A"
+        border_col = "#334155" if is_dark else "#CBD5E1"
+
+        img = Image.new("RGB", (W, H), bg_main)
+        d = ImageDraw.Draw(img)
+
+        f_norm = cls._load_ui_font(10 * scale, bold=False)
+        f_bold = cls._load_ui_font(10 * scale, bold=True)
+        f_title = cls._load_ui_font(15 * scale, bold=True)
+        f_btn = cls._load_ui_font(9 * scale, bold=True)
+        f_badge = cls._load_ui_font(10 * scale, bold=True)
+
+        # 1. Navbar
+        d.rounded_rectangle([10 * scale, 10 * scale, W - 10 * scale, 58 * scale], radius=8 * scale, fill=card_bg, outline=border_col, width=2)
+        d.rounded_rectangle([22 * scale, 18 * scale, 48 * scale, 44 * scale], radius=6 * scale, fill="#136DEC")
+        d.text((58 * scale, 22 * scale), "WAVE", fill=text_fg, font=f_title)
+
+        d.rounded_rectangle([155 * scale, 18 * scale, 285 * scale, 44 * scale], radius=6 * scale, fill="#334155" if is_dark else "#F8FAFC", outline=border_col, width=2)
+        d.text((166 * scale, 24 * scale), "Live Presentation", fill=text_fg, font=f_bold)
+        d.text((302 * scale, 24 * scale), "Settings & Keybinds", fill="#94A3B8" if is_dark else "#64748B", font=f_norm)
+
+        d.rounded_rectangle([W - 455 * scale, 20 * scale, W - 255 * scale, 44 * scale], radius=12 * scale, fill="#0F172A" if is_dark else "#F8FAFC", outline=border_col, width=1)
+        d.text((W - 438 * scale, 25 * scale), "● CAM ACTIVE (41.7 FPS)", fill="#10B981", font=f_norm)
+
+        d.text((W - 225 * scale, 25 * scale), "ENGINE", fill="#94A3B8" if is_dark else "#475569", font=f_norm)
+        d.rounded_rectangle([W - 155 * scale, 21 * scale, W - 115 * scale, 43 * scale], radius=11 * scale, fill="#136DEC")
+
+        d.ellipse([W - 95 * scale, 21 * scale, W - 65 * scale, 43 * scale], fill="#1E3A8A" if is_dark else "#E0E7FF")
+        d.text((W - 86 * scale, 25 * scale), "👤", fill="#93C5FD" if is_dark else "#3730A3", font=f_norm)
+        d.rounded_rectangle([W - 55 * scale, 21 * scale, W - 14 * scale, 43 * scale], radius=6 * scale, fill="#0F172A" if is_dark else "#F8FAFC", outline=border_col, width=1)
+        d.text((W - 48 * scale, 25 * scale), "Theme", fill=text_fg, font=f_norm)
+
+        # 2. Camera Feed
+        d.rounded_rectangle([16 * scale, 68 * scale, W - 16 * scale, 336 * scale], radius=6 * scale, fill="#111827" if is_dark else "#2B2D30", outline=border_col, width=2)
+        d.text((36 * scale, 84 * scale), "DIRECTION: READY (NO HAND)", fill="#4ADE80", font=f_title)
+        d.text((W // 2 - 140 * scale, 195 * scale), "Live Camera Feed & Hand Overlay", fill="#94A3B8", font=f_bold)
+
+        # 3. Telemetry Card
+        d.rounded_rectangle([16 * scale, 346 * scale, W - 16 * scale, 408 * scale], radius=6 * scale, fill=card_bg, outline=border_col, width=2)
+        d.rounded_rectangle([32 * scale, 356 * scale, 66 * scale, 390 * scale], radius=6 * scale, fill="#1E3A8A" if is_dark else "#E8F1FD")
+        d.text((82 * scale, 354 * scale), "Awaiting Gesture...", fill=text_fg, font=f_bold)
+        d.rounded_rectangle([245 * scale, 356 * scale, 320 * scale, 378 * scale], radius=4 * scale, fill="#0F172A" if is_dark else "#F1F5F9")
+        d.text((254 * scale, 360 * scale), "STANDBY", fill="#94A3B8" if is_dark else "#64748B", font=f_norm)
+        d.text((82 * scale, 382 * scale), "Last Dispatched: None", fill="#94A3B8" if is_dark else "#64748B", font=f_norm)
+
+        pills = ["PIN: NONE", "SLIDE: 1", "HAND: NONE", "MODE: ON"]
+        px = W - 470 * scale
+        for p in pills:
+            d.rounded_rectangle([px, 362 * scale, px + 106 * scale, 390 * scale], radius=6 * scale, fill="#0F172A" if is_dark else "#F8FAFC", outline=border_col, width=1)
+            d.text((px + 10 * scale, 370 * scale), p, fill=text_fg, font=f_norm)
+            px += 112 * scale
+
+        # 4. Bottom Control Bar
+        d.rounded_rectangle([16 * scale, 416 * scale, W - 16 * scale, H - 10 * scale], radius=6 * scale, fill=card_bg, outline=border_col, width=2)
+
+        btns = [
+            ("Pause", "#0F172A" if is_dark else "#F8FAFC"),
+            ("Cam Off", "#2B161A" if is_dark else "#FEF2F2"),
+            ("Zoom ON", "#064E3B" if is_dark else "#DCFCE7"),
+            ("Mic (✌️)", "#3B2F08" if is_dark else "#FEF9C3"),
+            ("Session Log", "#3B2F08" if is_dark else "#FEF9C3"),
+            ("Spot", "#0F172A" if is_dark else "#F8FAFC"),
+            ("Pin", "#1E3A8A" if is_dark else "#E8F1FD"),
+            ("Undo", "#0F172A" if is_dark else "#F8FAFC"),
+        ]
+
+        bx = 30 * scale
+        bw = 104 * scale
+        gap = 10 * scale
+        for txt, col in btns:
+            d.rounded_rectangle([bx, 428 * scale, bx + bw, 450 * scale], radius=5 * scale, fill=col, outline=border_col, width=1)
+            d.text((bx + 10 * scale, 434 * scale), txt, fill=text_fg, font=f_btn)
+            bx += bw + gap
+
+        muted = "#94A3B8" if is_dark else "#64748B"
+        d.text((bx + 6 * scale, 434 * scale), "CONF: 0.0%", fill=muted, font=f_norm)
+        cls._draw_badge(d, bx + 28 * scale, 418 * scale, "19", size=17 * scale, font=f_badge)
+
+        d.text((W - 310 * scale, 434 * scale), "FPS: 41.7 | LAT: 15.3 ms | ROI OFF | ZOOM: IDLE", fill=muted, font=f_norm)
+        cls._draw_badge(d, W - 180 * scale, 418 * scale, "20", size=17 * scale, font=f_badge)
+
+        cls._draw_badge(d, 215 * scale, 14 * scale, "1", size=17 * scale, font=f_badge)
+        cls._draw_badge(d, W - 455 * scale, 14 * scale, "2", size=17 * scale, font=f_badge)
+        cls._draw_badge(d, W - 225 * scale, 14 * scale, "3", size=17 * scale, font=f_badge)
+        cls._draw_badge(d, W - 48 * scale, 14 * scale, "4", size=17 * scale, font=f_badge)
+        cls._draw_badge(d, 28 * scale, 78 * scale, "5", size=17 * scale, font=f_badge)
+        cls._draw_badge(d, 28 * scale, 352 * scale, "6", size=17 * scale, font=f_badge)
+
+        px = W - 470 * scale
+        for idx_p in range(7, 11):
+            cls._draw_badge(d, px + 8 * scale, 356 * scale, str(idx_p), size=17 * scale, font=f_badge)
+            px += 112 * scale
+
+        bx = 30 * scale
+        for idx_b in range(11, 19):
+            cls._draw_badge(d, bx + 8 * scale, 418 * scale, str(idx_b), size=17 * scale, font=f_badge)
+            bx += bw + gap
+
+        return ImageTk.PhotoImage(img.resize((width, height), Image.Resampling.LANCZOS))
+
+    @classmethod
+    def _render_single_guide_image(cls, diagram_key, is_dark=False, width=960, height=360):
+        """Renders each popup/tab diagram cleanly in code with matching callout badges."""
+        scale = 2
+        W, H = width * scale, height * scale
+
+        bg_main = "#F1F5F9"
+        card_bg = "#FFFFFF"
+        text_fg = "#0F172A"
+        border_col = "#CBD5E1"
+
+        img = Image.new("RGB", (W, H), bg_main)
+        d = ImageDraw.Draw(img)
+
+        f_norm = cls._load_ui_font(9 * scale, bold=False)
+        f_bold = cls._load_ui_font(10 * scale, bold=True)
+        f_title = cls._load_ui_font(13 * scale, bold=True)
+        f_badge = cls._load_ui_font(10 * scale, bold=True)
+
+        if diagram_key == "code_live_log":
+            ax0, ay0, ax1, ay1 = 24 * scale, 22 * scale, W - 24 * scale, H - 16 * scale
+            d.rounded_rectangle([ax0, ay0, ax1, ay1], radius=8 * scale, fill="#FEF9C3", outline="#CA8A04", width=2)
+            d.rectangle([ax0 + 2, ay0 + 2, ax1 - 2, ay0 + 44 * scale], fill="#FDE047")
+            d.text((ax0 + 42 * scale, ay0 + 13 * scale), "LIVE SESSION LOG", fill="#713F12", font=f_title)
+            cls._draw_badge(d, ax0 + 14 * scale, ay0 + 12 * scale, "A", size=18 * scale, font=f_badge)
+
+            d.rounded_rectangle([ax1 - 295 * scale, ay0 + 10 * scale, ax1 - 165 * scale, ay0 + 36 * scale], radius=5 * scale, fill="#10B981")
+            d.text((ax1 - 262 * scale, ay0 + 16 * scale), "Start Mic", fill="#FFFFFF", font=f_bold)
+            cls._draw_badge(d, ax1 - 295 * scale, ay0 + 12 * scale, "1", size=17 * scale, font=f_badge)
+
+            d.rounded_rectangle([ax1 - 155 * scale, ay0 + 10 * scale, ax1 - 36 * scale, ay0 + 36 * scale], radius=5 * scale, fill="#2563EB")
+            d.text((ax1 - 138 * scale, ay0 + 16 * scale), "Review & Share", fill="#FFFFFF", font=f_bold)
+            cls._draw_badge(d, ax1 - 155 * scale, ay0 + 12 * scale, "2", size=17 * scale, font=f_badge)
+
+            d.text((ax0 + 20 * scale, ay0 + 56 * scale), "Slide #1 — WAVE Presentation", fill="#1E3A8A", font=f_bold)
+
+            d.rounded_rectangle([ax0 + 20 * scale, ay0 + 84 * scale, ax0 + 150 * scale, ay0 + 114 * scale], radius=5 * scale, fill="#FEF08A", outline="#CA8A04")
+            d.text((ax0 + 45 * scale, ay0 + 92 * scale), "☆ Star Slide", fill="#713F12", font=f_bold)
+            cls._draw_badge(d, ax0 + 20 * scale, ay0 + 84 * scale, "3", size=17 * scale, font=f_badge)
+
+            d.rounded_rectangle([ax0 + 166 * scale, ay0 + 84 * scale, ax0 + 305 * scale, ay0 + 114 * scale], radius=5 * scale, fill="#FFE4E6", outline="#F43F5E")
+            d.text((ax0 + 190 * scale, ay0 + 92 * scale), "★ Starred List", fill="#9F1239", font=f_bold)
+            cls._draw_badge(d, ax0 + 166 * scale, ay0 + 84 * scale, "4", size=17 * scale, font=f_badge)
+
+            d.rounded_rectangle([ax1 - 300 * scale, ay0 + 84 * scale, ax1 - 165 * scale, ay0 + 114 * scale], radius=5 * scale, fill="#9333EA")
+            d.text((ax1 - 268 * scale, ay0 + 92 * scale), "+ Park Q&A", fill="#FFFFFF", font=f_bold)
+            cls._draw_badge(d, ax1 - 300 * scale, ay0 + 84 * scale, "5", size=17 * scale, font=f_badge)
+
+            d.rounded_rectangle([ax1 - 150 * scale, ay0 + 84 * scale, ax1 - 20 * scale, ay0 + 114 * scale], radius=5 * scale, fill="#F3E8FF", outline="#A855F7")
+            d.text((ax1 - 122 * scale, ay0 + 92 * scale), "📌 Saved Q&A", fill="#581C87", font=f_bold)
+            cls._draw_badge(d, ax1 - 150 * scale, ay0 + 84 * scale, "6", size=17 * scale, font=f_badge)
+
+            d.text((ax0 + 36 * scale, ay0 + 132 * scale), "Actions:", fill="#713F12", font=f_bold)
+            cls._draw_badge(d, ax0 + 16 * scale, ay0 + 132 * scale, "7", size=17 * scale, font=f_badge)
+            for idx_a, act_txt in enumerate(["Pin Slide", "Return Next", "Zoom 150%", "Zoom 100%"]):
+                x_a = ax0 + (100 + idx_a * 124) * scale
+                d.rounded_rectangle([x_a, ay0 + 126 * scale, x_a + 112 * scale, ay0 + 150 * scale], radius=4 * scale, fill="#DBEAFE", outline="#93C5FD")
+                d.text((x_a + 14 * scale, ay0 + 132 * scale), act_txt, fill="#1E3A8A", font=f_norm)
+
+            d.rectangle([ax0 + 20 * scale, ay0 + 164 * scale, ax1 - 20 * scale, ay1 - 54 * scale], fill="#FFFBEB", outline="#FDE047", width=2)
+            d.text((ax0 + 36 * scale, ay0 + 178 * scale), "Chronological Session Notes & Captured Events", fill="#64748B", font=f_norm)
+            cls._draw_badge(d, ax0 + 20 * scale, ay0 + 164 * scale, "8", size=17 * scale, font=f_badge)
+
+            d.rectangle([ax0 + 20 * scale, ay1 - 42 * scale, ax1 - 165 * scale, ay1 - 14 * scale], fill="#FFFFFF", outline="#CA8A04", width=1)
+            d.rounded_rectangle([ax1 - 152 * scale, ay1 - 42 * scale, ax1 - 88 * scale, ay1 - 14 * scale], radius=4 * scale, fill="#D97706")
+            d.text((ax1 - 134 * scale, ay1 - 35 * scale), "Add", fill="#FFFFFF", font=f_bold)
+            d.rounded_rectangle([ax1 - 80 * scale, ay1 - 42 * scale, ax1 - 20 * scale, ay1 - 14 * scale], radius=4 * scale, fill="#FEF08A", outline="#CA8A04")
+            d.text((ax1 - 66 * scale, ay1 - 35 * scale), "Clear", fill="#713F12", font=f_bold)
+            cls._draw_badge(d, ax0 + 14 * scale, ay1 - 42 * scale, "9", size=17 * scale, font=f_badge)
+
+        elif diagram_key == "code_qa_pair":
+            mid_x = W // 2
+            bx0, by0, bx1, by1 = 20 * scale, 22 * scale, mid_x - 16 * scale, H - 16 * scale
+            d.rounded_rectangle([bx0, by0, bx1, by1], radius=8 * scale, fill=card_bg, outline=border_col, width=2)
+            d.text((bx0 + 24 * scale, by0 + 14 * scale), "Saved Audience Questions (Q&A)", fill=text_fg, font=f_title)
+            cls._draw_badge(d, bx0 + 12 * scale, by0 + 12 * scale, "B", size=18 * scale, font=f_badge)
+            d.text((bx0 + 24 * scale, by0 + 66 * scale), "Shows parked audience questions in chronological order", fill="#475569", font=f_norm)
+            d.text((bx0 + 24 * scale, by0 + 88 * scale), "with 'Slide # →' buttons to jump to each slide.", fill="#475569", font=f_norm)
+
+            cx0, cy0, cx1, cy1 = mid_x + 16 * scale, 22 * scale, W - 20 * scale, H - 16 * scale
+            d.rounded_rectangle([cx0, cy0, cx1, cy1], radius=8 * scale, fill=card_bg, outline=border_col, width=2)
+            d.text((cx0 + 24 * scale, cy0 + 14 * scale), "Park Audience Question", fill=text_fg, font=f_title)
+            cls._draw_badge(d, cx0 + 12 * scale, cy0 + 12 * scale, "C", size=18 * scale, font=f_badge)
+            d.text((cx0 + 24 * scale, cy0 + 52 * scale), "Question or follow-up to park for Slide #1:", fill=text_fg, font=f_bold)
+            d.rectangle([cx0 + 24 * scale, cy0 + 78 * scale, cx1 - 24 * scale, cy0 + 112 * scale], fill="#F8FAFC", outline=border_col, width=2)
+            d.rounded_rectangle([cx0 + 90 * scale, cy1 - 54 * scale, cx0 + 190 * scale, cy1 - 20 * scale], radius=5 * scale, fill="#E2E8F0", outline="#94A3B8")
+            d.text((cx0 + 128 * scale, cy1 - 44 * scale), "OK", fill=text_fg, font=f_bold)
+            d.rounded_rectangle([cx0 + 206 * scale, cy1 - 54 * scale, cx0 + 316 * scale, cy1 - 20 * scale], radius=5 * scale, fill="#E2E8F0", outline="#94A3B8")
+            d.text((cx0 + 238 * scale, cy1 - 44 * scale), "Cancel", fill=text_fg, font=f_bold)
+
+        elif diagram_key == "code_share_tab":
+            dx0, dy0, dx1, dy1 = 24 * scale, 22 * scale, W - 24 * scale, H - 16 * scale
+            d.rounded_rectangle([dx0, dy0, dx1, dy1], radius=8 * scale, fill=card_bg, outline=border_col, width=2)
+            d.text((dx0 + 36 * scale, dy0 + 14 * scale), "Chronological Session Review & Export", fill=text_fg, font=f_title)
+            cls._draw_badge(d, dx0 + 14 * scale, dy0 + 12 * scale, "D", size=18 * scale, font=f_badge)
+
+            d.rounded_rectangle([dx0 + 20 * scale, dy0 + 48 * scale, dx1 - 20 * scale, dy0 + 82 * scale], radius=5 * scale, fill="#F8FAFC", outline=border_col)
+            d.text((dx0 + 48 * scale, dy0 + 58 * scale), "☐ Show Starred Slides Only", fill=text_fg, font=f_bold)
+            cls._draw_badge(d, dx0 + 24 * scale, dy0 + 58 * scale, "D1", size=17 * scale, font=f_badge)
+            d.rounded_rectangle([dx1 - 150 * scale, dy0 + 53 * scale, dx1 - 30 * scale, dy0 + 77 * scale], radius=4 * scale, fill="#DCFCE7")
+            d.text((dx1 - 136 * scale, dy0 + 59 * scale), "✓ Sorted by time", fill="#15803D", font=f_norm)
+
+            d.rectangle([dx0 + 20 * scale, dy0 + 94 * scale, dx1 - 20 * scale, dy1 - 62 * scale], fill="#FFFFFF", outline=border_col, width=1)
+            d.text((dx0 + 36 * scale, dy0 + 108 * scale), "Session Timeline & Captured Log Entries", fill="#475569", font=f_norm)
+            cls._draw_badge(d, dx0 + 20 * scale, dy0 + 94 * scale, "D2", size=17 * scale, font=f_badge)
+
+            d.rounded_rectangle([dx0 + 36 * scale, dy1 - 48 * scale, dx0 + 185 * scale, dy1 - 16 * scale], radius=5 * scale, fill="#2563EB")
+            d.text((dx0 + 54 * scale, dy1 - 39 * scale), "Copy Summary", fill="#FFFFFF", font=f_bold)
+            d.rounded_rectangle([dx0 + 198 * scale, dy1 - 48 * scale, dx0 + 380 * scale, dy1 - 16 * scale], radius=5 * scale, fill="#059669")
+            d.text((dx0 + 214 * scale, dy1 - 39 * scale), "Save HTML / PDF / MD", fill="#FFFFFF", font=f_bold)
+            d.rounded_rectangle([dx0 + 393 * scale, dy1 - 48 * scale, dx0 + 545 * scale, dy1 - 16 * scale], radius=5 * scale, fill="#E2E8F0")
+            d.text((dx0 + 412 * scale, dy1 - 39 * scale), "Open in Browser", fill=text_fg, font=f_bold)
+            cls._draw_badge(d, dx0 + 16 * scale, dy1 - 32 * scale, "D3", size=17 * scale, font=f_badge)
+
+        elif diagram_key == "code_starred_tab":
+            ex0, ey0, ex1, ey1 = 24 * scale, 22 * scale, W - 24 * scale, H - 16 * scale
+            d.rounded_rectangle([ex0, ey0, ex1, ey1], radius=8 * scale, fill=card_bg, outline=border_col, width=2)
+            d.text((ex0 + 36 * scale, ey0 + 14 * scale), "Starred Slides — Spoken Highlights & Slide Jump", fill=text_fg, font=f_title)
+            cls._draw_badge(d, ex0 + 14 * scale, ey0 + 12 * scale, "E", size=18 * scale, font=f_badge)
+
+            d.rounded_rectangle([ex0 + 24 * scale, ey0 + 62 * scale, ex1 - 24 * scale, ey0 + 150 * scale], radius=6 * scale, fill="#FFFBEB", outline="#FDE047", width=2)
+            d.text((ex0 + 42 * scale, ey0 + 74 * scale), "Slide #1 • Spoken Lines & Images", fill=text_fg, font=f_bold)
+            d.text((ex0 + 42 * scale, ey0 + 102 * scale), "Talked about: spoken highlights & timestamps", fill="#475569", font=f_norm)
+            d.rounded_rectangle([ex1 - 165 * scale, ey0 + 82 * scale, ex1 - 42 * scale, ey0 + 118 * scale], radius=5 * scale, fill="#2563EB")
+            d.text((ex1 - 144 * scale, ey0 + 92 * scale), "Go to Slide →", fill="#FFFFFF", font=f_bold)
+            cls._draw_badge(d, ex0 + 24 * scale, ey0 + 62 * scale, "E1", size=17 * scale, font=f_badge)
+
+            d.rounded_rectangle([ex0 + 36 * scale, ey1 - 52 * scale, ex0 + 260 * scale, ey1 - 18 * scale], radius=5 * scale, fill="#DC2626")
+            d.text((ex0 + 54 * scale, ey1 - 43 * scale), "Export Starred Slides Only", fill="#FFFFFF", font=f_bold)
+            cls._draw_badge(d, ex0 + 16 * scale, ey1 - 35 * scale, "E2", size=17 * scale, font=f_badge)
+
+        return ImageTk.PhotoImage(img.resize((width, height), Image.Resampling.LANCZOS))
+
+    @classmethod
+    def _draw_hand_pose(cls, draw, cx, cy, scale_f, skin_fill, skin_outline, finger_states, sideways_dir=0):
+        thumb_up, idx_up, mid_up, rng_up, pnk_up = finger_states
+        s = scale_f
+
+        if sideways_dir != 0:
+            d_sign = 1 if sideways_dir > 0 else -1
+            pw = int(16 * s)
+            ph = int(12 * s)
+            draw.rounded_rectangle(
+                [cx - pw, cy - ph, cx + pw, cy + ph],
+                radius=max(6, int(7 * s)),
+                fill=skin_fill,
+                outline=skin_outline,
+                width=max(2, int(2.2 * s))
+            )
+            if thumb_up:
+                draw.line(
+                    [(cx - d_sign * int(3 * s), cy - ph + 2), (cx + d_sign * int(10 * s), cy - ph - int(10 * s))],
+                    fill=skin_outline, width=max(4, int(5 * s))
+                )
+                r_t = max(3, int(2.8 * s))
+                tx = cx + d_sign * int(10 * s)
+                ty = cy - ph - int(10 * s)
+                draw.ellipse([tx - r_t, ty - r_t, tx + r_t, ty + r_t], fill=skin_fill, outline=skin_outline, width=max(2, int(1.8 * s)))
+
+            y_offsets = [-0.65, -0.22, 0.22, 0.65]
+            f_lens = [15, 18, 16, 13]
+            f_ups = [idx_up, mid_up, rng_up, pnk_up]
+            for yf, flen, fup in zip(y_offsets, f_lens, f_ups):
+                fy = cy + int(yf * ph)
+                if fup:
+                    tip_x = cx + d_sign * (pw + int(flen * s))
+                    draw.line([(cx + d_sign * (pw - 2), fy), (tip_x, fy)], fill=skin_outline, width=max(4, int(4.8 * s)))
+                    r = max(3, int(2.6 * s))
+                    draw.ellipse([tip_x - r, fy - r, tip_x + r, fy + r], fill=skin_fill, outline=skin_outline, width=max(2, int(1.8 * s)))
+                else:
+                    kn_x = cx + d_sign * (pw + int(2 * s))
+                    r = max(3, int(2.8 * s))
+                    draw.ellipse([kn_x - r, fy - r, kn_x + r, fy + r], fill=skin_fill, outline=skin_outline, width=max(2, int(1.8 * s)))
+            return
+
+        pw = int(15 * s)
+        ph = int(17 * s)
+        palm_top = cy - int(4 * s)
+        palm_bot = palm_top + ph
+        draw.rounded_rectangle(
+            [cx - pw, palm_top, cx + pw, palm_bot],
+            radius=max(6, int(7 * s)),
+            fill=skin_fill,
+            outline=skin_outline,
+            width=max(2, int(2.2 * s))
+        )
+
+        if thumb_up:
+            draw.line(
+                [(cx - pw + 2, palm_top + int(5 * s)), (cx - pw - int(10 * s), palm_top - int(12 * s))],
+                fill=skin_outline, width=max(4, int(5.5 * s))
+            )
+            draw.ellipse(
+                [cx - pw - int(14 * s), palm_top - int(16 * s), cx - pw - int(6 * s), palm_top - int(8 * s)],
+                fill=skin_fill, outline=skin_outline, width=max(2, int(2 * s))
+            )
+        else:
+            draw.rounded_rectangle(
+                [cx - pw - int(7 * s), palm_top + int(3 * s), cx - pw + int(3 * s), palm_top + int(13 * s)],
+                radius=4, fill=skin_fill, outline=skin_outline, width=max(2, int(2 * s))
+            )
+
+        is_peace_v = (idx_up and mid_up and not rng_up and not pnk_up)
+        specs = [
+            (-0.68, 17, idx_up, -int(5 * s) if is_peace_v else 0),
+            (-0.23, 21, mid_up, +int(5 * s) if is_peace_v else 0),
+            (0.23, 19, rng_up, 0),
+            (0.68, 15, pnk_up, 0),
+        ]
+        for x_frac, ext_len, is_up, tip_spread in specs:
+            fx = cx + int(x_frac * pw)
+            if is_up:
+                top_y = palm_top - int(ext_len * s)
+                tip_x = fx + tip_spread
+                draw.line([(fx, palm_top + 2), (tip_x, top_y)], fill=skin_outline, width=max(4, int(5.0 * s)))
+                r = max(3, int(2.8 * s))
+                draw.ellipse([tip_x - r, top_y - r, tip_x + r, top_y + r], fill=skin_fill, outline=skin_outline, width=max(2, int(1.8 * s)))
+            else:
+                kn_y = palm_top - int(3 * s)
+                r = max(3, int(3.2 * s))
+                draw.ellipse([fx - r, kn_y - r, fx + r, kn_y + r], fill=skin_fill, outline=skin_outline, width=max(2, int(1.8 * s)))
+
+    @classmethod
+    def _build_animated_gesture_frames(cls, kind, is_dark=False, size=48):
+        scale = 3
+        num_frames = 6
+        frames = []
+
+        is_swipe = (kind == "swipe_lr")
+        box_w = int(size * 1.45) if is_swipe else size
+        box_h = size
+        W = box_w * scale
+        H = box_h * scale
+
+        bg_col = "#1E293B" if is_dark else "#F1F5F9"
+        border_col = "#475569" if is_dark else "#CBD5E1"
+        hand_fill = "#334155" if is_dark else "#FFFFFF"
+        hand_line = "#93C5FD" if is_dark else "#1E3A8A"
+        active_col = "#34D399" if is_dark else "#059669"
+        arrow_col = "#FBBF24" if is_dark else "#D97706"
+        ink_col = "#FB7185" if is_dark else "#DC2626"
+        track_bg = "#0F172A" if is_dark else "#E2E8F0"
+
+        for f_idx in range(num_frames):
+            t = f_idx / float(num_frames - 1)
+            img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+            d = ImageDraw.Draw(img)
+            d.rounded_rectangle([0, 0, W - 1, H - 1], radius=int(H * 0.20), fill=bg_col, outline=border_col, width=3)
+
+            if is_swipe:
+                if f_idx < 3:
+                    p = f_idx / 2.0
+                    direction = 1
+                    start_x = int(W * 0.24)
+                    end_x = int(W * 0.76)
+                else:
+                    p = (f_idx - 3) / 2.0
+                    direction = -1
+                    start_x = int(W * 0.76)
+                    end_x = int(W * 0.24)
+
+                curr_x = int(start_x + (end_x - start_x) * p)
+                hand_y = int(H * 0.64)
+                arrow_y = int(H * 0.22)
+
+                d.line([int(W * 0.20), arrow_y, int(W * 0.80), arrow_y], fill=track_bg, width=4)
+                if abs(curr_x - start_x) > 2:
+                    d.line([start_x, arrow_y, curr_x, arrow_y], fill=arrow_col, width=5)
+                head_x = curr_x + direction * 10
+                d.polygon(
+                    [(head_x + direction * 8, arrow_y), (head_x - direction * 8, arrow_y - 8), (head_x - direction * 8, arrow_y + 8)],
+                    fill=arrow_col
+                )
+
+                cls._draw_hand_pose(
+                    d, curr_x, hand_y, scale_f=0.92,
+                    skin_fill=hand_fill, skin_outline=hand_line,
+                    finger_states=(True, True, True, True, True),
+                    sideways_dir=direction
+                )
+
+            else:
+                cx = W // 2
+                cy = int(H * 0.56)
+                hold_done = (f_idx >= num_frames - 2)
+                pose_line = active_col if hold_done else hand_line
+
+                if kind == "open_palm":
+                    cls._draw_hand_pose(d, cx, cy, scale_f=1.05, skin_fill=hand_fill, skin_outline=pose_line,
+                                        finger_states=(True, True, True, True, True))
+                elif kind == "index_draw":
+                    cls._draw_hand_pose(d, cx - 8, cy, scale_f=1.05, skin_fill=hand_fill, skin_outline=pose_line,
+                                        finger_states=(False, True, False, False, False))
+                    ink_x0 = cx + 10
+                    ink_y0 = int(H * 0.26)
+                    ink_x1 = ink_x0 + int(10 + t * 28)
+                    d.line([ink_x0, ink_y0, ink_x1, ink_y0 - 8], fill=ink_col, width=4)
+                elif kind == "three_undo":
+                    cls._draw_hand_pose(d, cx, cy, scale_f=1.05, skin_fill=hand_fill, skin_outline=pose_line,
+                                        finger_states=(False, True, True, True, False))
+                elif kind == "four_zoom":
+                    cls._draw_hand_pose(d, cx, cy, scale_f=1.05, skin_fill=hand_fill, skin_outline=pose_line,
+                                        finger_states=(False, True, True, True, True))
+                elif kind == "pinky_star":
+                    cls._draw_hand_pose(d, cx, cy, scale_f=1.05, skin_fill=hand_fill, skin_outline=pose_line,
+                                        finger_states=(False, False, False, False, True))
+                elif kind == "peace_mic":
+                    cls._draw_hand_pose(d, cx, cy, scale_f=1.05, skin_fill=hand_fill, skin_outline=pose_line,
+                                        finger_states=(False, True, True, False, False))
+                elif kind == "thumbs_up":
+                    cls._draw_hand_pose(d, cx, int(H * 0.60), scale_f=1.0, skin_fill=hand_fill, skin_outline=pose_line,
+                                        finger_states=(True, False, False, False, False),
+                                        sideways_dir=1)
+
+                bar_x0, bar_y0 = 14, H - 16
+                bar_x1, bar_y1 = W - 14, H - 8
+                d.rounded_rectangle([bar_x0, bar_y0, bar_x1, bar_y1], radius=4, fill=track_bg)
+                fill_w = int((bar_x1 - bar_x0) * ((f_idx + 1) / float(num_frames)))
+                bar_col = active_col if hold_done else hand_line
+                d.rounded_rectangle([bar_x0, bar_y0, bar_x0 + max(6, fill_w), bar_y1], radius=4, fill=bar_col)
+
+            frames.append(ImageTk.PhotoImage(img.resize((box_w, box_h), Image.Resampling.LANCZOS)))
+
+        return frames
+
+    def _start_manual_animation_loop(self):
+        self._stop_manual_animation_loop()
+
+        def _tick():
+            if (
+                not getattr(self, "_manual_expanded", False)
+                or getattr(self, "_manual_category", "gestures") != "gestures"
+                or self.config.get("active_tab") != "settings"
+            ):
+                self._manual_anim_job = None
+                return
+
+            self._manual_anim_idx = (getattr(self, "_manual_anim_idx", 0) + 1) % 6
+            for kind, lbl_widget in getattr(self, "_manual_anim_labels", {}).items():
+                frames = getattr(self, "_manual_anim_frames", {}).get(kind)
+                if frames and lbl_widget.winfo_exists():
+                    lbl_widget.configure(image=frames[self._manual_anim_idx])
+
+            self._manual_anim_job = self.root.after(160, _tick)
+
+        self._manual_anim_job = self.root.after(160, _tick)
+
+    def _stop_manual_animation_loop(self):
+        job = getattr(self, "_manual_anim_job", None)
+        if job is not None:
+            try:
+                self.root.after_cancel(job)
+            except Exception:
+                pass
+            self._manual_anim_job = None
+
+    def _on_lighting_slider_change(self, val):
+        float_val = float(val)
+        if hasattr(self, "light_val_lbl"):
+            self.light_val_lbl.configure(text=f"{int(round(float_val * 100))}%")
+        self.config["lighting_sensitivity"] = round(float_val, 2)
+        self.ipc_config.save(self.config)
+
+    def _on_confidence_slider_change(self, val):
+        float_val = float(val)
+        if hasattr(self, "conf_val_lbl"):
+            self.conf_val_lbl.configure(text=f"{float_val:.2f}")
+        self.config["min_detection_confidence"] = round(float_val, 2)
+        self.ipc_config.save(self.config)
+
+    def _build_vertical_settings_view(self):
+        self._stop_manual_animation_loop()
+
+        is_dark = (self.config.get("theme", "light") == "dark")
+        row_surface = "#162032" if is_dark else "#F8FAFC"
+        row_text_fg = "#E2E8F0" if is_dark else "#1E293B"
+        row_sub_fg = "#94A3B8" if is_dark else "#475569"
+        chip_bg = "#26354F" if is_dark else "#EEF2FF"
+        chip_fg = "#93C5FD" if is_dark else "#3730A3"
+        effect_bg = "#132A24" if is_dark else "#ECFDF5"
+        effect_fg = "#6EE7B7" if is_dark else "#047857"
+
+        if not hasattr(self, "_manual_expanded"):
+            self._manual_expanded = False
+        if not hasattr(self, "_manual_category"):
+            self._manual_category = "gestures"
+
+        self._manual_anim_frames = {
+            kind: self._build_animated_gesture_frames(kind, is_dark=is_dark, size=48)
+            for kind, _, _, _, _ in self.GESTURE_MANUAL_ITEMS
+        }
+        self._manual_anim_labels = {}
+        self._manual_anim_idx = 0
+
+        outer_canvas = tk.Canvas(self.settings_view, bg=self.BG_MAIN, highlightthickness=0, bd=0)
+        v_scroll = tk.Scrollbar(self.settings_view, orient="vertical", command=outer_canvas.yview)
+        outer_canvas.configure(yscrollcommand=v_scroll.set)
+
+        v_scroll.pack(side="right", fill="y")
+        outer_canvas.pack(side="left", fill="both", expand=True)
+
+        wrapper = tk.Frame(outer_canvas, bg=self.BG_MAIN)
+        win_id = outer_canvas.create_window((0, 0), window=wrapper, anchor="nw")
+
+        def _sync_scroll_region(event=None):
+            if outer_canvas.winfo_exists():
+                outer_canvas.configure(scrollregion=outer_canvas.bbox("all"))
+                outer_canvas.itemconfigure(win_id, width=max(outer_canvas.winfo_width(), 600))
+
+        wrapper.bind("<Configure>", _sync_scroll_region)
+        outer_canvas.bind("<Configure>", _sync_scroll_region)
+
+        def _on_mousewheel(event):
+            if not outer_canvas.winfo_exists() or self.config.get("active_tab") != "settings":
+                return
+            if getattr(event, "num", None) == 4:
+                outer_canvas.yview_scroll(-3, "units")
+            elif getattr(event, "num", None) == 5:
+                outer_canvas.yview_scroll(3, "units")
+            elif getattr(event, "delta", 0):
+                steps = int(-event.delta / 120)
+                if steps == 0:
+                    steps = -1 if event.delta > 0 else 1
+                outer_canvas.yview_scroll(steps * 2, "units")
+
+        outer_canvas.bind_all("<MouseWheel>", _on_mousewheel, add="+")
+        outer_canvas.bind_all("<Button-4>", _on_mousewheel, add="+")
+        outer_canvas.bind_all("<Button-5>", _on_mousewheel, add="+")
+
+        padded = tk.Frame(wrapper, bg=self.BG_MAIN)
+        padded.pack(fill="both", expand=True, padx=56, pady=8)
+
+        header_row = tk.Frame(padded, bg=self.BG_MAIN)
+        header_row.pack(fill="x", pady=(0, 8))
+
+        title_col = tk.Frame(header_row, bg=self.BG_MAIN)
+        title_col.pack(side="left", anchor="w")
+
+        tk.Label(
+            title_col, text="⚙  CAMERA-FIRST HARDWARE REPLACEMENT & MULTIMODAL SUITE", font=("Segoe UI", 8, "bold"),
+            fg=self.BLUE_PRIMARY, bg=self.BG_MAIN
+        ).pack(anchor="w")
+
+        tk.Label(
+            title_col, text="Settings & Gesture Key Mappings", font=("Segoe UI", 18, "bold"),
+            fg=self.SLATE_900, bg=self.BG_MAIN
+        ).pack(anchor="w")
+
+        right_actions = tk.Frame(header_row, bg=self.BG_MAIN)
+        right_actions.pack(side="right", anchor="s")
+
+        reset_btn = tk.Label(
+            right_actions, text="↺ Reset Defaults", font=("Segoe UI", 9, "bold"),
+            fg="#FFFFFF", bg=self.BLUE_PRIMARY, padx=14, pady=6, cursor="hand2"
+        )
+        reset_btn.pack(side="right", padx=(8, 0))
+        reset_btn.bind("<Button-1>", lambda e: self.reset_default_mappings())
+
+        export_btn = tk.Label(
+            right_actions, text="↓ Export JSON", font=("Segoe UI", 8, "bold"),
+            fg=self.SLATE_700, bg=self.BG_CARD, highlightthickness=1, highlightbackground=self.BORDER_LIGHT,
+            padx=12, pady=6, cursor="hand2"
+        )
+        export_btn.pack(side="right")
+        export_btn.bind("<Button-1>", lambda e: self.export_json_dialog())
+
+        video_card = tk.Frame(
+            padded, bg=self.BG_CARD, highlightthickness=1, highlightbackground=self.BORDER_LIGHT,
+            padx=22, pady=8
+        )
+        video_card.pack(fill="x", pady=(0, 10))
+
+        vc_head = tk.Frame(video_card, bg=self.BG_CARD)
+        vc_head.pack(fill="x", pady=(0, 4))
+        tk.Label(
+            vc_head, text="VISION ENGINE, ZOOM LOCK & SPOTLIGHT CONTROLS",
+            font=("Segoe UI", 9, "bold"), fg=self.BLUE_PRIMARY, bg=self.BG_CARD
+        ).pack(side="left")
+
+        self.live_lat_badge = tk.Label(
+            vc_head, text="Pipeline Latency: -- ms", font=("Segoe UI", 8, "bold"),
+            fg=self.GREEN_TEXT, bg=self.GREEN_BG, padx=8, pady=2
+        )
+        self.live_lat_badge.pack(side="right")
+
+        v_row0 = tk.Frame(video_card, bg=self.BG_CARD)
+        v_row0.pack(fill="x", pady=2)
+        tk.Label(
+            v_row0, text="Webcam Sensor Capture (Hardware Power)",
+            font=("Segoe UI", 9, "bold"), fg=self.SLATE_900, bg=self.BG_CARD
+        ).pack(side="left")
+        self._create_info_badge(
+            v_row0,
+            "Webcam Sensor Capture",
+            "Physically turns your laptop webcam ON or OFF."
+        )
+        self.settings_cam_toggle = tk.Label(
+            v_row0,
+            image=self.assets["toggle_on"] if self.config.get("camera_enabled", True) else self.assets["toggle_off"],
+            bg=self.BG_CARD, cursor="hand2"
+        )
+        self.settings_cam_toggle.pack(side="right")
+        self.settings_cam_toggle.bind("<Button-1>", lambda e: self.toggle_camera())
+
+        v_row_comp = tk.Frame(video_card, bg=self.BG_CARD)
+        v_row_comp.pack(fill="x", pady=4)
+        comp_left = tk.Frame(v_row_comp, bg=self.BG_CARD)
+        comp_left.pack(side="left", fill="x", expand=True)
+        tk.Label(
+            comp_left, text="Hand Tracking Mode",
+            font=("Segoe UI", 9, "bold"), fg=self.SLATE_900, bg=self.BG_CARD
+        ).pack(side="left")
+        self._create_info_badge(
+            comp_left,
+            "Hand Tracking Mode",
+            "Fast is lighter and quicker on most laptops; High Accuracy helps when standing farther back or at an angle."
+        )
+
+        mp_btn_box = tk.Frame(v_row_comp, bg=self.BG_CARD)
+        mp_btn_box.pack(side="right")
+        curr_comp = int(self.config.get("model_complexity", 0))
+
+        self.btn_comp_lite = tk.Label(
+            mp_btn_box, text="Fast (Light)", font=("Segoe UI", 8, "bold"),
+            bg=self.BLUE_PRIMARY if curr_comp == 0 else self.PILL_BG,
+            fg="#FFFFFF" if curr_comp == 0 else self.SLATE_700,
+            padx=14, pady=3, cursor="hand2"
+        )
+        self.btn_comp_lite.pack(side="left", padx=(0, 6))
+        self.btn_comp_lite.bind("<Button-1>", lambda e: self._set_model_complexity(0))
+
+        self.btn_comp_full = tk.Label(
+            mp_btn_box, text="High Accuracy (Distant)", font=("Segoe UI", 8, "bold"),
+            bg=self.BLUE_PRIMARY if curr_comp == 1 else self.PILL_BG,
+            fg="#FFFFFF" if curr_comp == 1 else self.SLATE_700,
+            padx=14, pady=3, cursor="hand2"
+        )
+        self.btn_comp_full.pack(side="left")
+        self.btn_comp_full.bind("<Button-1>", lambda e: self._set_model_complexity(1))
+
+        tk.Label(
+            video_card, text="ENVIRONMENT & DETECTION CALIBRATION",
+            font=("Segoe UI", 9, "bold"), fg=self.BLUE_PRIMARY, bg=self.BG_CARD
+        ).pack(anchor="w", pady=(10, 6))
+
+        self.light_row = tk.Frame(video_card, bg=self.BG_CARD)
+        self.light_row.pack(fill="x", pady=2)
+        tk.Label(self.light_row, text="Lighting Sensitivity (Brightness Boost)", font=("Segoe UI", 9, "bold"), fg=self.SLATE_900, bg=self.BG_CARD).pack(side="left")
+
+        self.light_val_lbl = tk.Label(self.light_row, text=f"{int(self.config.get('lighting_sensitivity', 0.5)*100)}%", font=("Segoe UI", 9, "bold"), fg=self.BLUE_PRIMARY, bg=self.BG_CARD)
+        self.light_val_lbl.pack(side="right")
+
+        self.light_slider = tk.Scale(
+            video_card, from_=0.0, to=1.0, resolution=0.05, orient="horizontal",
+            showvalue=False, bg=self.BG_CARD, highlightthickness=0,
+            troughcolor=self.PILL_BG, fg=self.BLUE_PRIMARY,
+            command=self._on_lighting_slider_change
+        )
+        self.light_slider.set(float(self.config.get("lighting_sensitivity", 0.50)))
+        self.light_slider.pack(fill="x", pady=(0, 8))
+
+        self.conf_row = tk.Frame(video_card, bg=self.BG_CARD)
+        self.conf_row.pack(fill="x", pady=2)
+        tk.Label(self.conf_row, text="Minimum Detection Confidence", font=("Segoe UI", 9, "bold"), fg=self.SLATE_900, bg=self.BG_CARD).pack(side="left")
+
+        self.conf_val_lbl = tk.Label(self.conf_row, text=f"{self.config.get('min_detection_confidence', 0.65):.2f}", font=("Segoe UI", 9, "bold"), fg=self.BLUE_PRIMARY, bg=self.BG_CARD)
+        self.conf_val_lbl.pack(side="right")
+
+        self.conf_slider = tk.Scale(
+            video_card, from_=0.40, to=0.95, resolution=0.05, orient="horizontal",
+            showvalue=False, bg=self.BG_CARD, highlightthickness=0,
+            troughcolor=self.PILL_BG, fg=self.BLUE_PRIMARY,
+            command=self._on_confidence_slider_change
+        )
+        self.conf_slider.set(float(self.config.get("min_detection_confidence", 0.65)))
+        self.conf_slider.pack(fill="x", pady=(0, 8))
+
+        v_row_auto = tk.Frame(video_card, bg=self.BG_CARD)
+        v_row_auto.pack(fill="x", pady=2)
+        tk.Label(v_row_auto, text="Enable Auto-Lighting Adaptive Exposure", font=("Segoe UI", 9, "bold"), fg=self.SLATE_900, bg=self.BG_CARD).pack(side="left")
+        self.auto_light_toggle = tk.Label(
+            v_row_auto,
+            image=self.assets["toggle_on"] if self.config.get("enable_auto_lighting_optional", False) else self.assets["toggle_off"],
+            bg=self.BG_CARD, cursor="hand2"
+        )
+        self.auto_light_toggle.pack(side="right")
+        self.auto_light_toggle.bind("<Button-1>", lambda e: self._toggle_boolean_setting("enable_auto_lighting_optional", self.auto_light_toggle))
+
+        v_row_clahe = tk.Frame(video_card, bg=self.BG_CARD)
+        v_row_clahe.pack(fill="x", pady=2)
+        tk.Label(v_row_clahe, text="Low-Light Contrast Boost (CLAHE)", font=("Segoe UI", 9, "bold"), fg=self.SLATE_900, bg=self.BG_CARD).pack(side="left")
+        self.clahe_toggle = tk.Label(
+            v_row_clahe,
+            image=self.assets["toggle_on"] if self.config.get("low_light_clahe", False) else self.assets["toggle_off"],
+            bg=self.BG_CARD, cursor="hand2"
+        )
+        self.clahe_toggle.pack(side="right")
+        self.clahe_toggle.bind("<Button-1>", lambda e: self._toggle_boolean_setting("low_light_clahe", self.clahe_toggle))
+
+        v_row_tremor = tk.Frame(video_card, bg=self.BG_CARD)
+        v_row_tremor.pack(fill="x", pady=2)
+        tk.Label(v_row_tremor, text="♿ Accessibility: Tremor Stabilization", font=("Segoe UI", 9, "bold"), fg=self.SLATE_900, bg=self.BG_CARD).pack(side="left")
+        self.tremor_toggle = tk.Label(
+            v_row_tremor,
+            image=self.assets["toggle_on"] if self.config.get("accessibility_tremor_filter", False) else self.assets["toggle_off"],
+            bg=self.BG_CARD, cursor="hand2"
+        )
+        self.tremor_toggle.pack(side="right")
+        self.tremor_toggle.bind("<Button-1>", lambda e: self._toggle_boolean_setting("accessibility_tremor_filter", self.tremor_toggle))
+
+        v_row_roi = tk.Frame(video_card, bg=self.BG_CARD)
+        v_row_roi.pack(fill="x", pady=2)
+        tk.Label(v_row_roi, text="Presenter Region of Interest (ROI) Focus Zone", font=("Segoe UI", 9, "bold"), fg=self.SLATE_900, bg=self.BG_CARD).pack(side="left")
+
+        self.roi_toggle = tk.Label(
+            v_row_roi,
+            image=self.assets["toggle_on"] if self.config.get("enable_roi_optional", False) else self.assets["toggle_off"],
+            bg=self.BG_CARD, cursor="hand2"
+        )
+        self.roi_toggle.pack(side="right")
+        self.roi_toggle.bind("<Button-1>", lambda e: self._toggle_boolean_setting("enable_roi_optional", self.roi_toggle))
+
+        reset_roi_btn = tk.Label(
+            v_row_roi, text="↺ Reset ROI Box", font=("Segoe UI", 8, "bold"),
+            fg=self.SLATE_700, bg=self.PILL_BG, highlightthickness=1, highlightbackground=self.BORDER_LIGHT,
+            padx=10, pady=2, cursor="hand2"
+        )
+        reset_roi_btn.pack(side="right", padx=(0, 12))
+        reset_roi_btn.bind("<Button-1>", lambda e: self.reset_roi_bounds())
+
+        col_header = tk.Frame(padded, bg=self.BG_MAIN)
+        col_header.pack(fill="x", padx=12, pady=(2, 4))
+        tk.Label(col_header, text="GESTURE KEYBINDINGS & ACTIVE STATES", font=("Segoe UI", 8, "bold"), fg=self.SLATE_400, bg=self.BG_MAIN).pack(side="left")
+        tk.Label(col_header, text="STATE", font=("Segoe UI", 8, "bold"), fg=self.SLATE_400, bg=self.BG_MAIN).pack(side="right", padx=(0, 8))
+        tk.Label(col_header, text="EMULATED SHORTCUT", font=("Segoe UI", 8, "bold"), fg=self.SLATE_400, bg=self.BG_MAIN).pack(side="right", padx=(0, 110))
+
+        self.rows_container = tk.Frame(padded, bg=self.BG_MAIN)
+        self.rows_container.pack(fill="x")
+
+        self.row_widgets = {}
+        ordered_gestures = ["Right Swipe", "Left Swipe", "Open Palm", "Pinch In / Out", "Index Finger Point"]
+
+        for gesture in ordered_gestures:
+            row_card = tk.Frame(
+                self.rows_container, bg=self.BG_CARD, highlightthickness=1, highlightbackground=self.BORDER_LIGHT,
+                padx=16, pady=6
+            )
+            row_card.pack(fill="x", pady=(0, 6))
+
+            tk.Label(row_card, image=self.assets["icons"][gesture], bg=self.BG_CARD).pack(side="left", padx=(0, 14))
+
+            title_sub_col = tk.Frame(row_card, bg=self.BG_CARD)
+            title_sub_col.pack(side="left")
+            tk.Label(title_sub_col, text=gesture, font=("Segoe UI", 10, "bold"), fg=self.SLATE_900, bg=self.BG_CARD).pack(anchor="w")
+
+            _, default_pill, _ = self.DESCRIPTIONS.get(gesture, ("Action", "Key", "Key"))
+            mapped_val = self.config.get("gesture_mappings", {}).get(gesture, default_pill)
+            dyn_desc = self._get_dynamic_row_description(gesture, mapped_val)
+            desc_lbl = tk.Label(title_sub_col, text=dyn_desc, font=("Segoe UI", 8), fg=self.SLATE_500, bg=self.BG_CARD)
+            desc_lbl.pack(anchor="w")
+
+            is_enabled = self.config.get("gesture_states", {}).get(gesture, True)
+            toggle_lbl = tk.Label(
+                row_card,
+                image=self.assets["toggle_on"] if is_enabled else self.assets["toggle_off"],
+                bg=self.BG_CARD, cursor="hand2"
+            )
+            toggle_lbl.pack(side="right", padx=(12, 0))
+            toggle_lbl.bind("<Button-1>", lambda e, g=gesture: self.toggle_gesture_row(g))
+
+            rebind_btn = tk.Label(
+                row_card, text="REBIND", font=("Segoe UI", 8, "bold"),
+                fg=self.SLATE_700, bg=self.BG_CARD, highlightthickness=1, highlightbackground=self.BORDER_LIGHT,
+                padx=10, pady=4, cursor="hand2"
+            )
+            rebind_btn.pack(side="right", padx=(14, 4))
+            rebind_btn.bind("<Button-1>", lambda e, g=gesture: self.start_rebind(g))
+
+            display_pill = self._format_keycode_badge(gesture, mapped_val)
+            key_badge = tk.Label(
+                row_card, text=display_pill, font=("Segoe UI", 9, "bold"),
+                fg=self.BLUE_PRIMARY, bg=self.BLUE_LIGHT_BG, padx=12, pady=4
+            )
+            key_badge.pack(side="right")
+
+            self.row_widgets[gesture] = {
+                "badge": key_badge,
+                "rebind": rebind_btn,
+                "toggle": toggle_lbl,
+                "desc": desc_lbl
+            }
+
+        manual_card = tk.Frame(
+            padded, bg=self.BG_CARD, highlightthickness=1, highlightbackground=self.BORDER_LIGHT,
+            padx=20, pady=12
+        )
+        manual_card.pack(fill="x", pady=(10, 18))
+
+        manual_header = tk.Frame(manual_card, bg=self.BG_CARD, cursor="hand2")
+        manual_header.pack(fill="x")
+
+        arrow_char = "▾" if self._manual_expanded else "▸"
+        manual_toggle_lbl = tk.Label(
+            manual_header,
+            text=f"{arrow_char}  User Manual — Gestures, Voice & Live Screen Guide",
+            font=("Segoe UI", 10, "bold"),
+            fg=self.BLUE_PRIMARY,
+            bg=self.BG_CARD,
+            cursor="hand2"
+        )
+        manual_toggle_lbl.pack(side="left")
+
+        hint_lbl = tk.Label(
+            manual_header,
+            text="Click to collapse" if self._manual_expanded else "Click to expand",
+            font=("Segoe UI", 8, "bold"),
+            fg=self.SLATE_500,
+            bg=self.PILL_BG,
+            padx=8,
+            pady=2,
+            cursor="hand2"
+        )
+        hint_lbl.pack(side="right")
+
+        manual_body = tk.Frame(manual_card, bg=self.BG_CARD)
+        if self._manual_expanded:
+            manual_body.pack(fill="x", pady=(10, 0))
+
+        cat_tabs = tk.Frame(manual_body, bg=self.BG_CARD)
+        cat_tabs.pack(fill="x", pady=(0, 8))
+
+        gesture_list_frame = tk.Frame(manual_body, bg=self.BG_CARD)
+        voice_list_frame = tk.Frame(manual_body, bg=self.BG_CARD)
+        screen_guide_frame = tk.Frame(manual_body, bg=self.BG_CARD)
+
+        btn_gestures = tk.Label(
+            cat_tabs, text="✋ Gesture Commands", font=("Segoe UI", 9, "bold"),
+            padx=12, pady=4, cursor="hand2"
+        )
+        btn_gestures.pack(side="left", padx=(0, 6))
+
+        btn_voice = tk.Label(
+            cat_tabs, text="🎙️ Voice Commands", font=("Segoe UI", 9, "bold"),
+            padx=12, pady=4, cursor="hand2"
+        )
+        btn_voice.pack(side="left", padx=(0, 6))
+
+        btn_screen = tk.Label(
+            cat_tabs, text="🖥️ Live Screen & Popups", font=("Segoe UI", 9, "bold"),
+            padx=12, pady=4, cursor="hand2"
+        )
+        btn_screen.pack(side="left")
+
+        def _sync_animation_state():
+            if self._manual_expanded and self._manual_category == "gestures":
+                self._start_manual_animation_loop()
+            else:
+                self._stop_manual_animation_loop()
+
+        def _toggle_manual_dropdown(event=None):
+            self._manual_expanded = not self._manual_expanded
+            if self._manual_expanded:
+                manual_toggle_lbl.configure(text="▾  User Manual — Gestures, Voice & Live Screen Guide")
+                hint_lbl.configure(text="Click to collapse")
+                manual_body.pack(fill="x", pady=(10, 0))
+            else:
+                manual_toggle_lbl.configure(text="▸  User Manual — Gestures, Voice & Live Screen Guide")
+                hint_lbl.configure(text="Click to expand")
+                manual_body.pack_forget()
+            _sync_animation_state()
+            self.root.after_idle(_sync_scroll_region)
+
+        manual_header.bind("<Button-1>", _toggle_manual_dropdown)
+        manual_toggle_lbl.bind("<Button-1>", _toggle_manual_dropdown)
+        hint_lbl.bind("<Button-1>", _toggle_manual_dropdown)
+
+        def _select_manual_category(cat_name):
+            self._manual_category = cat_name
+            for b_w, c_k in [(btn_gestures, "gestures"), (btn_voice, "voice"), (btn_screen, "screen")]:
+                if c_k == cat_name:
+                    b_w.configure(bg=self.BLUE_PRIMARY, fg="#FFFFFF")
+                else:
+                    b_w.configure(bg=self.PILL_BG, fg=self.SLATE_700)
+
+            gesture_list_frame.pack_forget()
+            voice_list_frame.pack_forget()
+            screen_guide_frame.pack_forget()
+
+            if cat_name == "voice":
+                voice_list_frame.pack(fill="x")
+            elif cat_name == "screen":
+                screen_guide_frame.pack(fill="x")
+            else:
+                gesture_list_frame.pack(fill="x")
+
+            _sync_animation_state()
+            self.root.after_idle(_sync_scroll_region)
+
+        btn_gestures.bind("<Button-1>", lambda e: _select_manual_category("gestures"))
+        btn_voice.bind("<Button-1>", lambda e: _select_manual_category("voice"))
+        btn_screen.bind("<Button-1>", lambda e: _select_manual_category("screen"))
+
+        for kind, g_title, timing_txt, g_desc, effect_txt in self.GESTURE_MANUAL_ITEMS:
+            g_row = tk.Frame(
+                gesture_list_frame, bg=row_surface,
+                highlightthickness=1, highlightbackground=self.BORDER_LIGHT,
+                padx=12, pady=7
+            )
+            g_row.pack(fill="x", pady=3)
+
+            anim_lbl = tk.Label(g_row, image=self._manual_anim_frames[kind][0], bg=row_surface)
+            anim_lbl.pack(side="left", padx=(0, 12))
+            self._manual_anim_labels[kind] = anim_lbl
+
+            txt_box = tk.Frame(g_row, bg=row_surface)
+            txt_box.pack(side="left", fill="x", expand=True)
+
+            top_line = tk.Frame(txt_box, bg=row_surface)
+            top_line.pack(anchor="w")
+            tk.Label(top_line, text=g_title, font=("Segoe UI", 9, "bold"), fg=row_text_fg, bg=row_surface).pack(side="left", padx=(0, 8))
+            tk.Label(top_line, text=timing_txt, font=("Segoe UI", 8, "bold"), fg=chip_fg, bg=chip_bg, padx=6, pady=1).pack(side="left")
+
+            tk.Label(txt_box, text=g_desc, font=("Segoe UI", 9), fg=row_sub_fg, bg=row_surface, anchor="w", justify="left", wraplength=560).pack(anchor="w", pady=(2, 0))
+
+            tk.Label(
+                g_row, text=effect_txt, font=("Segoe UI", 8, "bold"),
+                fg=effect_fg, bg=effect_bg, padx=8, pady=3
+            ).pack(side="right")
+
+        for phrase_txt, v_desc, effect_txt in self.VOICE_MANUAL_ITEMS:
+            v_row = tk.Frame(
+                voice_list_frame, bg=row_surface,
+                highlightthickness=1, highlightbackground=self.BORDER_LIGHT,
+                padx=12, pady=7
+            )
+            v_row.pack(fill="x", pady=3)
+            tk.Label(
+                v_row, text=phrase_txt, font=("Segoe UI", 9, "bold"),
+                fg=chip_fg, bg=chip_bg, padx=9, pady=3
+            ).pack(side="left", padx=(0, 12))
+            tk.Label(
+                v_row, text=v_desc, font=("Segoe UI", 9),
+                fg=row_sub_fg, bg=row_surface, anchor="w", justify="left", wraplength=480
+            ).pack(side="left", fill="x", expand=True)
+            tk.Label(
+                v_row, text=effect_txt, font=("Segoe UI", 8, "bold"),
+                fg=effect_fg, bg=effect_bg, padx=8, pady=3
+            ).pack(side="right")
+
+        # 1. Live Presentation Screen (LightLiveP.png / DarkLiveP.png) + 1-20 guide
+        tk.Label(
+            screen_guide_frame,
+            text="1. Live Presentation Screen & Controls (Numbers 1–20 map to every element):",
+            font=("Segoe UI", 9, "bold"),
+            fg=row_text_fg,
+            bg=self.BG_CARD,
+            anchor="w"
+        ).pack(fill="x", pady=(2, 4))
+
+        self._live_screen_photo = self._render_live_screen_overview(is_dark=is_dark, width=1100, height=460)
+        tk.Label(screen_guide_frame, image=self._live_screen_photo, bg=self.BG_CARD).pack(anchor="w", pady=(0, 8))
+
+        for num_str, b_name, b_desc in self.LIVE_SCREEN_ALL_REFERENCE:
+            ref_row = tk.Frame(
+                screen_guide_frame, bg=row_surface,
+                highlightthickness=1, highlightbackground=self.BORDER_LIGHT,
+                padx=10, pady=4
+            )
+            ref_row.pack(fill="x", pady=2)
+            tk.Label(
+                ref_row, text=f" {num_str} ", font=("Segoe UI", 8, "bold"),
+                fg="#FFFFFF", bg=self.BLUE_PRIMARY, padx=5, pady=1
+            ).pack(side="left", padx=(0, 8))
+            tk.Label(
+                ref_row, text=f"{b_name}:", font=("Segoe UI", 9, "bold"),
+                fg=row_text_fg, bg=row_surface, width=28, anchor="w"
+            ).pack(side="left")
+            tk.Label(
+                ref_row, text=b_desc, font=("Segoe UI", 9),
+                fg=row_sub_fg, bg=row_surface, anchor="w", justify="left", wraplength=620
+            ).pack(side="left", fill="x", expand=True)
+
+        # 2. Standalone / paired popup diagrams, each immediately followed by its guide (A -> B & C -> D -> E)
+        self._popup_guide_photos = []
+        for pop_code, pop_title, badge_col, diagram_key, img_w, img_h, bullets_list in self.POPUP_GUIDE_SECTIONS:
+            p_card = tk.Frame(
+                screen_guide_frame, bg=row_surface,
+                highlightthickness=1, highlightbackground=self.BORDER_LIGHT,
+                padx=12, pady=10
+            )
+            p_card.pack(fill="x", pady=(10, 4))
+
+            p_head = tk.Frame(p_card, bg=row_surface)
+            p_head.pack(fill="x", pady=(0, 6))
+            tk.Label(
+                p_head, text=f" {pop_code} ", font=("Segoe UI", 8, "bold"),
+                fg="#FFFFFF", bg=badge_col,
+                padx=5, pady=1
+            ).pack(side="left", padx=(0, 8))
+            tk.Label(
+                p_head, text=pop_title, font=("Segoe UI", 9, "bold"),
+                fg=row_text_fg, bg=row_surface, anchor="w"
+            ).pack(side="left")
+
+            sec_photo = self._render_single_guide_image(diagram_key, is_dark=is_dark, width=img_w, height=img_h)
+            self._popup_guide_photos.append(sec_photo)
+            tk.Label(p_card, image=sec_photo, bg=row_surface).pack(anchor="w", pady=(0, 8))
+
+            for b_code, b_title, b_line in bullets_list:
+                bullet_row = tk.Frame(p_card, bg=row_surface)
+                bullet_row.pack(fill="x", padx=(12, 0), pady=1)
+                tk.Label(
+                    bullet_row, text=f"[{b_code}]", font=("Segoe UI", 8, "bold"),
+                    fg=self.BLUE_PRIMARY, bg=row_surface, width=4, anchor="w"
+                ).pack(side="left")
+                tk.Label(
+                    bullet_row, text=f"{b_title}: {b_line}", font=("Segoe UI", 8),
+                    fg=row_sub_fg, bg=row_surface, anchor="w", justify="left", wraplength=760
+                ).pack(side="left", fill="x", expand=True)
+
+        _select_manual_category(self._manual_category)
+        _sync_animation_state()
+
+    @classmethod
+    def _get_dynamic_action_summary(cls, gesture_name, mapped_val):
+        low = str(mapped_val).lower()
+        if "right" in low:
+            return "Next Slide (Right Arrow)"
+        elif "left" in low:
+            return "Previous Slide (Left Arrow)"
+        elif "engine" in low or "toggle" in low or "pause" in low:
+            return "Pause / Resume Engine"
+        elif "draw" in low:
+            return "Air-Draw Screen Annotation"
+        elif "ctrl" in low:
+            return "Zoom Slide"
+        elif "key l" in low or low == "l":
+            return "Laser Pointer / Air-Draw (Key L)"
+        elif "key " in low:
+            ch = low.replace("key ", "").strip().upper()
+            return f"Custom Shortcut (Key {ch})"
+        return f"Custom Shortcut ({mapped_val})"
+
+    @classmethod
+    def _get_dynamic_row_description(cls, gesture_name, mapped_val):
+        if gesture_name == "Open Palm":
+            return "Pause Engine & Wipe+Save Ink — Hold Open Palm (1.2s) to toggle recognition"
+        if gesture_name == "Pinch In / Out":
+            return "Zoom Slide — Unlock first (4-finger hold / button / 'Unlock zoom'), then Pinch or say 'Zoom 200'"
+
+        low = str(mapped_val).lower()
+        if gesture_name in ("Right Swipe", "Left Swipe"):
+            if "right" in low:
+                return "Next Slide — Fires Right Arrow once per swipe (auto-scaled for 5m-10m+ range)"
+            elif "left" in low:
+                return "Previous Slide — Fires Left Arrow once per swipe (auto-scaled for 5m-10m+ range)"
+            else:
+                return f"Custom Action ({mapped_val}) — Fires once per swipe (return hand to center to re-arm)"
+
+        if "draw" in low or "key l" in low or low == "l":
+            return "Air-Draw & Laser — Hold pointer finger up (0.25s) to draw; fold/hide finger to stop"
+        elif "right" in low:
+            return "Next Slide — Triggers Right Arrow shortcut"
+        elif "left" in low:
+            return "Previous Slide — Triggers Left Arrow shortcut"
+        return f"Air-Draw + Custom Shortcut — Draws on screen & emulates '{mapped_val}'"
+
+    def _draw_roi_overlay(self, img, card_w, card_h, inside_roi=True):
+        roi_bounds = self.config.get("roi_bounds", [0.16, 0.10, 0.84, 0.90])
+        x0 = int(roi_bounds[0] * card_w)
+        y0 = int(roi_bounds[1] * card_h)
+        x1 = int(roi_bounds[2] * card_w)
+        y1 = int(roi_bounds[3] * card_h)
+
+        is_dragging = (self.roi_drag_mode is not None)
+        color = (255, 200, 0) if is_dragging else ((236, 109, 19) if inside_roi else (0, 165, 255))
+        cv2.rectangle(img, (x0, y0), (x1, y1), color, 2 if is_dragging else 1, cv2.LINE_AA)
+
+        clen = 22
+        thick = 3
+        handle_r = 5
+        for cx, cy, dx, dy in [
+            (x0, y0, clen, clen),
+            (x1, y0, -clen, clen),
+            (x0, y1, clen, -clen),
+            (x1, y1, -clen, -clen)
+        ]:
+            cv2.line(img, (cx, cy), (cx + dx, cy), color, thick, cv2.LINE_AA)
+            cv2.line(img, (cx, cy), (cx, cy + dy), color, thick, cv2.LINE_AA)
+            cv2.rectangle(img, (cx - handle_r, cy - handle_r), (cx + handle_r, cy + handle_r), (255, 255, 255), -1)
+            cv2.rectangle(img, (cx - handle_r, cy - handle_r), (cx + handle_r, cy + handle_r), color, 2)
+
+        tag = "ACTIVE ROI ZONE" if inside_roi else "ROI LOCKED: IGNORING BACKGROUND"
+        cv2.putText(
+            img, tag, (max(x0 + 6, 12), max(y0 - 10, 20)),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.50, color, 2, cv2.LINE_AA
+        )
+
 
 # ==============================================================================
-# 8. MAIN DESKTOP APPLICATION & REAL-TIME CONTROL LOOP SECTION
+# 9. MAIN DESKTOP APPLICATION & REAL-TIME CONTROL LOOP SECTION
 # ==============================================================================
-class WaveDesktopApp:
+class WaveDesktopApp(WaveSettingsAndManualMixin):
     BG_MAIN = "#F8FAFC"
     BG_CARD = "#FFFFFF"
     BORDER_LIGHT = "#E2E8F0"
@@ -4311,7 +5577,7 @@ class WaveDesktopApp:
         },
         "dark": {
             "BG_MAIN": "#0B1120", "BG_CARD": "#1E293B", "BORDER": "#334155",
-            "FG_PRIMARY": "#F8FAFC", "FG_MUTED": "#94A3B8", "ACCENT": "#3B82F6", "PILL_BG": "#0F172A"
+            "FG_PRIMARY": "#F8FAFC", "FG_MUTED": "#94A3B8", "ACCENT": "#3B82F6", "PILL_BG": "#1E293B"
         }
     }
 
@@ -4452,27 +5718,12 @@ class WaveDesktopApp:
         self._apply_accessibility_profile()
         self._bind_shortcuts()
 
-        self._sync_camera_ui(cam_start_on)
-        self._sync_spotlight_ui(bool(self.config.get("spotlight_enabled", False)))
-        self._sync_zoom_lock_ui(bool(self.config.get("zoom_unlocked", False)))
-        initial_tab = self.config.get("active_tab", "live")
-        if initial_tab not in ("live", "settings"):
-            initial_tab = "live"
-        self.switch_tab(initial_tab)
+        start_theme = self.config.get("theme", "light")
+        if start_theme not in ("light", "dark"):
+            start_theme = "light"
+        self.apply_theme(start_theme)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.update_loop()
-
-    def _on_lighting_slider_change(self, val):
-        float_val = float(val)
-        self.light_val_lbl.configure(text=f"{int(round(float_val * 100))}%")
-        self.config["lighting_sensitivity"] = round(float_val, 2)
-        self.ipc_config.save(self.config)
-
-    def _on_confidence_slider_change(self, val):
-        float_val = float(val)
-        self.conf_val_lbl.configure(text=f"{float_val:.2f}")
-        self.config["min_detection_confidence"] = round(float_val, 2)
-        self.ipc_config.save(self.config)
 
     def _get_calibration_sample(self):
         _, frame, _, _ = self.cam_stream.read()
@@ -4519,54 +5770,75 @@ class WaveDesktopApp:
         self.ipc_config.save(self.config)
         self.apply_theme(new_theme)
 
+    def _sync_tab_styles(self):
+        active_tab = self.config.get("active_tab", "live")
+        is_dark = (self.config.get("theme", "light") == "dark")
+        inactive_bg = "#0F172A" if is_dark else "#F1F5F9"
+        inactive_fg = "#94A3B8" if is_dark else "#64748B"
+        active_bg = "#334155" if is_dark else "#FFFFFF"
+        active_live_fg = "#F8FAFC" if is_dark else "#0F172A"
+        active_settings_fg = "#60A5FA" if is_dark else "#136DEC"
+
+        if hasattr(self, "tab_live_btn") and self.tab_live_btn.winfo_exists():
+            if active_tab == "live":
+                self.tab_live_btn.configure(bg=active_bg, fg=active_live_fg)
+                self.tab_settings_btn.configure(bg=inactive_bg, fg=inactive_fg)
+            else:
+                self.tab_live_btn.configure(bg=inactive_bg, fg=inactive_fg)
+                self.tab_settings_btn.configure(bg=active_bg, fg=active_settings_fg)
+
+        if hasattr(self, "theme_btn") and self.theme_btn.winfo_exists():
+            self.theme_btn.configure(
+                bg="#1E293B" if is_dark else "#F1F5F9",
+                fg="#F8FAFC" if is_dark else "#334155",
+                highlightbackground="#334155" if is_dark else "#E2E8F0"
+            )
+
     def apply_theme(self, theme_name="light"):
         pal = self.THEMES.get(theme_name, self.THEMES["light"])
         self.config["theme"] = theme_name
-        # 1. Update instance constants so ALL newly-built widgets use new colors
-        self.BG_MAIN       = pal["BG_MAIN"]
-        self.BG_CARD       = pal["BG_CARD"]
-        self.BORDER_LIGHT  = pal["BORDER"]
-        self.SLATE_900     = pal["FG_PRIMARY"]
-        self.SLATE_700     = pal["FG_MUTED"]
-        self.SLATE_500     = pal["FG_MUTED"]
-        self.SLATE_400     = pal["FG_MUTED"]
-        self.BLUE_PRIMARY  = pal["ACCENT"]
-        self.PILL_BG       = pal["PILL_BG"]
+        self.BG_MAIN = pal["BG_MAIN"]
+        self.BG_CARD = pal["BG_CARD"]
+        self.BORDER_LIGHT = pal["BORDER"]
+        self.SLATE_900 = pal["FG_PRIMARY"]
+        self.SLATE_700 = pal["FG_MUTED"]
+        self.SLATE_500 = pal["FG_MUTED"]
+        self.SLATE_400 = pal["FG_MUTED"]
+        self.BLUE_PRIMARY = pal["ACCENT"]
+        self.PILL_BG = pal["PILL_BG"]
 
-        # Semantic badge backgrounds (used in telemetry / status pills)
         if theme_name == "dark":
             self.BLUE_LIGHT_BG = "#1E3A8A"
-            self.GREEN_BG      = "#064E3B"
-            self.AMBER_BG      = "#78350F"
-            self.RED_BG        = "#7F1D1D"
+            self.GREEN_BG = "#064E3B"
+            self.AMBER_BG = "#78350F"
+            self.RED_BG = "#7F1D1D"
         else:
             self.BLUE_LIGHT_BG = "#E8F1FD"
-            self.GREEN_BG      = "#DCFCE7"
-            self.AMBER_BG      = "#FEF3C7"
-            self.RED_BG        = "#FEE2E2"
+            self.GREEN_BG = "#DCFCE7"
+            self.AMBER_BG = "#FEF3C7"
+            self.RED_BG = "#FEE2E2"
 
-        # 2. Update persistent shells (navbar, root, containers)
         self.root.configure(bg=pal["BG_MAIN"])
-        self.navbar.configure(bg=pal["BG_CARD"], highlightbackground=pal["BORDER"])
         self.content_container.configure(bg=pal["BG_MAIN"])
         self.live_view.configure(bg=pal["BG_MAIN"])
         self.settings_view.configure(bg=pal["BG_MAIN"])
-        self.theme_btn.configure(bg=pal["PILL_BG"], fg=pal["FG_PRIMARY"],
-                                 highlightbackground=pal["BORDER"])
 
-        self.root.after(50, self._rebuild_navbar)
+        self._rebuild_navbar()
 
-        # 3. Destroy + rebuild Live view (uses new constants)
         for child in self.live_view.winfo_children():
             child.destroy()
         self._build_live_presentation_view()
 
-        # 4. Destroy + rebuild Settings view (uses new constants)
         for child in self.settings_view.winfo_children():
             child.destroy()
         self._build_vertical_settings_view()
 
-        # 5. Persist and return to the active tab
+        self._sync_camera_ui(bool(self.config.get("camera_enabled", True)))
+        self._sync_engine_ui(bool(self.config.get("recognition_enabled", True)))
+        self._sync_spotlight_ui(bool(self.config.get("spotlight_enabled", False)))
+        self._sync_zoom_lock_ui(bool(self.zoom_controller.unlocked))
+        self._sync_voice_btn_ui(bool(self.voice_notes.is_listening))
+        self._refresh_bookmark_pills()
         self.switch_tab(self.config.get("active_tab", "live"))
 
     def switch_tab(self, tab_name):
@@ -4575,21 +5847,20 @@ class WaveDesktopApp:
         self.config["active_tab"] = tab_name
         self.ipc_config.save(self.config)
 
-        pal = self.THEMES.get(self.config.get("theme", "light"), self.THEMES["light"])
         self.live_view.pack_forget()
         self.settings_view.pack_forget()
 
-        for btn in (self.tab_live_btn, self.tab_settings_btn):
-            btn.configure(bg=pal["PILL_BG"], fg=pal["FG_MUTED"])
-
         if tab_name == "live":
+            self._stop_manual_animation_loop()
             self.live_view.pack(fill="both", expand=True)
-            self.tab_live_btn.configure(bg=pal["BG_CARD"], fg=pal["FG_PRIMARY"])
             if not self.config.get("camera_enabled", True):
                 self.cam_off_rendered = False
         else:
             self.settings_view.pack(fill="both", expand=True)
-            self.tab_settings_btn.configure(bg=pal["BG_CARD"], fg=pal["ACCENT"])
+            if getattr(self, "_manual_expanded", False) and getattr(self, "_manual_category", "gestures") == "gestures":
+                self._start_manual_animation_loop()
+
+        self._sync_tab_styles()
 
     def _anchor_ink_to_slide(self, slide_num, clear_after=True):
         if not self.air_canvas.has_ink:
@@ -4741,12 +6012,15 @@ class WaveDesktopApp:
         self.cam_txt = tk.Label(self.cam_pill, text="CAM ACTIVE", font=("Segoe UI", 8, "bold"), fg=self.SLATE_700, bg=self.PILL_BG, cursor="hand2")
         self.cam_txt.pack(side="left")
         self.cam_txt.bind("<Button-1>", lambda e: self.toggle_camera())
-        
+
     def _rebuild_navbar(self):
-        self.navbar.destroy()
+        if hasattr(self, "navbar") and self.navbar.winfo_exists():
+            self.navbar.destroy()
         self._build_navbar()
-        self.navbar.pack_forget() 
-        self.navbar.pack(side="top", fill="x", before=self.content_container)
+        if hasattr(self, "content_container") and self.content_container.winfo_exists():
+            self.navbar.pack_forget()
+            self.navbar.pack(side="top", fill="x", before=self.content_container)
+        self._sync_tab_styles()
 
     def _build_views(self):
         self.content_container = tk.Frame(self.root, bg=self.BG_MAIN)
@@ -4759,14 +6033,22 @@ class WaveDesktopApp:
         self._build_vertical_settings_view()
 
     def _build_live_presentation_view(self):
+        is_dark = (self.config.get("theme", "light") == "dark")
+        mic_bg = "#3B2F08" if is_dark else "#FEF9C3"
+        mic_fg = "#FDE047" if is_dark else "#854D0E"
+        mic_bd = "#A16207" if is_dark else "#FDE047"
+        log_bg = "#2E2405" if is_dark else "#FEF9C3"
+        log_fg = "#FACC15" if is_dark else "#713F12"
+        log_bd = "#CA8A04" if is_dark else "#FACC15"
+
         wrapper = tk.Frame(self.live_view, bg=self.BG_MAIN)
-        wrapper.pack(expand=True, fill="both", padx=110, pady=(18, 18))
+        wrapper.pack(expand=True, fill="both", padx=48, pady=(14, 14))
 
         self.video_card = tk.Frame(
             wrapper, bg="#0F172A", highlightthickness=1, highlightbackground=self.BORDER_LIGHT,
             width=960, height=500
         )
-        self.video_card.pack(side="top", fill="both", expand=True, pady=(0, 14))
+        self.video_card.pack(side="top", fill="both", expand=True, pady=(0, 12))
         self.video_card.pack_propagate(False)
 
         self.video_label = tk.Label(self.video_card, bg="#0F172A", bd=0)
@@ -4779,9 +6061,9 @@ class WaveDesktopApp:
 
         self.telemetry_card = tk.Frame(
             wrapper, bg=self.BG_CARD, highlightthickness=1, highlightbackground=self.BORDER_LIGHT,
-            padx=18, pady=14
+            padx=18, pady=12
         )
-        self.telemetry_card.pack(side="top", fill="x", pady=(0, 12))
+        self.telemetry_card.pack(side="top", fill="x", pady=(0, 10))
 
         left_info = tk.Frame(self.telemetry_card, bg=self.BG_CARD)
         left_info.pack(side="left")
@@ -4845,13 +6127,13 @@ class WaveDesktopApp:
 
         self.footer_card = tk.Frame(
             wrapper, bg=self.BG_CARD, highlightthickness=1, highlightbackground=self.BORDER_LIGHT,
-            padx=14, pady=10
+            padx=12, pady=8
         )
         self.footer_card.pack(side="top", fill="x")
 
         self.pause_btn_frame = tk.Frame(
             self.footer_card, bg=self.PILL_BG, highlightthickness=1, highlightbackground=self.BORDER_LIGHT,
-            padx=7, pady=6, cursor="hand2"
+            padx=6, pady=4, cursor="hand2"
         )
         self.pause_btn_frame.pack(side="left")
         self.pause_btn_frame.bind("<Button-1>", lambda e: self.toggle_engine())
@@ -4863,16 +6145,16 @@ class WaveDesktopApp:
         self.pause_icon_lbl.bind("<Button-1>", lambda e: self.toggle_engine())
 
         self.pause_txt_lbl = tk.Label(
-            self.pause_btn_frame, text="Pause", font=("Segoe UI", 9, "bold"), fg=self.SLATE_700, bg=self.PILL_BG, cursor="hand2"
+            self.pause_btn_frame, text="Pause", font=("Segoe UI", 8, "bold"), fg=self.SLATE_700, bg=self.PILL_BG, cursor="hand2"
         )
         self.pause_txt_lbl.pack(side="left")
         self.pause_txt_lbl.bind("<Button-1>", lambda e: self.toggle_engine())
 
         self.cam_btn_frame = tk.Frame(
             self.footer_card, bg=self.PILL_BG, highlightthickness=1, highlightbackground=self.BORDER_LIGHT,
-            padx=7, pady=6, cursor="hand2"
+            padx=6, pady=4, cursor="hand2"
         )
-        self.cam_btn_frame.pack(side="left", padx=(5, 0))
+        self.cam_btn_frame.pack(side="left", padx=(4, 0))
         self.cam_btn_frame.bind("<Button-1>", lambda e: self.toggle_camera())
 
         self.cam_btn_icon = tk.Label(
@@ -4882,62 +6164,62 @@ class WaveDesktopApp:
         self.cam_btn_icon.bind("<Button-1>", lambda e: self.toggle_camera())
 
         self.cam_btn_txt = tk.Label(
-            self.cam_btn_frame, text="Cam Off", font=("Segoe UI", 9, "bold"), fg=self.SLATE_700, bg=self.PILL_BG, cursor="hand2"
+            self.cam_btn_frame, text="Cam Off", font=("Segoe UI", 8, "bold"), fg=self.SLATE_700, bg=self.PILL_BG, cursor="hand2"
         )
         self.cam_btn_txt.pack(side="left")
         self.cam_btn_txt.bind("<Button-1>", lambda e: self.toggle_camera())
 
         self.zoom_lock_btn_frame = tk.Frame(
             self.footer_card, bg=self.PILL_BG, highlightthickness=1, highlightbackground=self.BORDER_LIGHT,
-            padx=7, pady=6, cursor="hand2"
+            padx=6, pady=4, cursor="hand2"
         )
-        self.zoom_lock_btn_frame.pack(side="left", padx=(5, 0))
+        self.zoom_lock_btn_frame.pack(side="left", padx=(4, 0))
         self.zoom_lock_btn_frame.bind("<Button-1>", lambda e: self._toggle_zoom_unlocked())
 
         self.zoom_lock_btn_lbl = tk.Label(
-            self.zoom_lock_btn_frame, text="🔒 Zoom", font=("Segoe UI", 9, "bold"),
+            self.zoom_lock_btn_frame, text="🔒 Zoom", font=("Segoe UI", 8, "bold"),
             fg=self.SLATE_700, bg=self.PILL_BG, cursor="hand2"
         )
         self.zoom_lock_btn_lbl.pack(side="left")
         self.zoom_lock_btn_lbl.bind("<Button-1>", lambda e: self._toggle_zoom_unlocked())
 
         self.voice_btn_frame = tk.Frame(
-            self.footer_card, bg="#FEF9C3", highlightthickness=1, highlightbackground="#FDE047",
-            padx=7, pady=6, cursor="hand2"
+            self.footer_card, bg=mic_bg, highlightthickness=1, highlightbackground=mic_bd,
+            padx=6, pady=4, cursor="hand2"
         )
-        self.voice_btn_frame.pack(side="left", padx=(5, 0))
+        self.voice_btn_frame.pack(side="left", padx=(4, 0))
         self.voice_btn_frame.bind("<Button-1>", lambda e: self._toggle_voice_note_action(show_window=False))
 
         self.voice_btn_lbl = tk.Label(
-            self.voice_btn_frame, text="🎙️ Mic (✌️)", font=("Segoe UI", 9, "bold"),
-            fg="#854D0E", bg="#FEF9C3", cursor="hand2"
+            self.voice_btn_frame, text="🎙️ Mic (✌️)", font=("Segoe UI", 8, "bold"),
+            fg=mic_fg, bg=mic_bg, cursor="hand2"
         )
         self.voice_btn_lbl.pack(side="left")
         self.voice_btn_lbl.bind("<Button-1>", lambda e: self._toggle_voice_note_action(show_window=False))
 
         self.notes_win_btn_frame = tk.Frame(
-            self.footer_card, bg="#FEF9C3", highlightthickness=1, highlightbackground="#FACC15",
-            padx=7, pady=6, cursor="hand2"
+            self.footer_card, bg=log_bg, highlightthickness=1, highlightbackground=log_bd,
+            padx=6, pady=4, cursor="hand2"
         )
-        self.notes_win_btn_frame.pack(side="left", padx=(5, 0))
+        self.notes_win_btn_frame.pack(side="left", padx=(4, 0))
         self.notes_win_btn_frame.bind("<Button-1>", lambda e: self.voice_notes.toggle_notes_window_visibility())
 
-        notes_win_lbl = tk.Label(
-            self.notes_win_btn_frame, text="📝 Session Log", font=("Segoe UI", 9, "bold"),
-            fg="#713F12", bg="#FEF9C3", cursor="hand2"
+        self.notes_win_lbl = tk.Label(
+            self.notes_win_btn_frame, text="📝 Session Log", font=("Segoe UI", 8, "bold"),
+            fg=log_fg, bg=log_bg, cursor="hand2"
         )
-        notes_win_lbl.pack(side="left")
-        notes_win_lbl.bind("<Button-1>", lambda e: self.voice_notes.toggle_notes_window_visibility())
+        self.notes_win_lbl.pack(side="left")
+        self.notes_win_lbl.bind("<Button-1>", lambda e: self.voice_notes.toggle_notes_window_visibility())
 
         self.spotlight_btn_frame = tk.Frame(
             self.footer_card, bg=self.PILL_BG, highlightthickness=1, highlightbackground=self.BORDER_LIGHT,
-            padx=7, pady=6, cursor="hand2"
+            padx=6, pady=4, cursor="hand2"
         )
-        self.spotlight_btn_frame.pack(side="left", padx=(5, 0))
+        self.spotlight_btn_frame.pack(side="left", padx=(4, 0))
         self.spotlight_btn_frame.bind("<Button-1>", lambda e: self.toggle_spotlight_on_drawn_ink())
 
         self.spotlight_btn_lbl = tk.Label(
-            self.spotlight_btn_frame, text="🔦 Spot", font=("Segoe UI", 9, "bold"),
+            self.spotlight_btn_frame, text="🔦 Spot", font=("Segoe UI", 8, "bold"),
             fg=self.SLATE_700, bg=self.PILL_BG, cursor="hand2"
         )
         self.spotlight_btn_lbl.pack(side="left")
@@ -4945,13 +6227,13 @@ class WaveDesktopApp:
 
         self.bm_btn_frame = tk.Frame(
             self.footer_card, bg=self.BLUE_LIGHT_BG, highlightthickness=1, highlightbackground="#BFDBFE",
-            padx=7, pady=6, cursor="hand2"
+            padx=6, pady=4, cursor="hand2"
         )
-        self.bm_btn_frame.pack(side="left", padx=(5, 0))
+        self.bm_btn_frame.pack(side="left", padx=(4, 0))
         self.bm_btn_frame.bind("<Button-1>", lambda e: self._handle_bookmark_command("pin_or_return"))
 
         self.bm_btn_lbl = tk.Label(
-            self.bm_btn_frame, text="📌 Pin", font=("Segoe UI", 9, "bold"),
+            self.bm_btn_frame, text="📌 Pin", font=("Segoe UI", 8, "bold"),
             fg=self.BLUE_PRIMARY, bg=self.BLUE_LIGHT_BG, cursor="hand2"
         )
         self.bm_btn_lbl.pack(side="left")
@@ -4959,19 +6241,19 @@ class WaveDesktopApp:
 
         self.undo_ink_btn = tk.Frame(
             self.footer_card, bg=self.PILL_BG, highlightthickness=1, highlightbackground=self.BORDER_LIGHT,
-            padx=7, pady=6, cursor="hand2"
+            padx=6, pady=4, cursor="hand2"
         )
-        self.undo_ink_btn.pack(side="left", padx=(5, 0))
+        self.undo_ink_btn.pack(side="left", padx=(4, 0))
         self.undo_ink_btn.bind("<Button-1>", lambda e: self._on_undo_ink_click())
 
         undo_lbl = tk.Label(
-            self.undo_ink_btn, text="↩ Undo", font=("Segoe UI", 9, "bold"),
+            self.undo_ink_btn, text="↩ Undo", font=("Segoe UI", 8, "bold"),
             fg=self.SLATE_700, bg=self.PILL_BG, cursor="hand2"
         )
         undo_lbl.pack(side="left")
         undo_lbl.bind("<Button-1>", lambda e: self._on_undo_ink_click())
 
-        tk.Frame(self.footer_card, bg=self.BORDER_LIGHT, width=1, height=20).pack(side="left", padx=6)
+        tk.Frame(self.footer_card, bg=self.BORDER_LIGHT, width=1, height=18).pack(side="left", padx=6)
 
         tk.Label(
             self.footer_card, text="CONF: ", font=("Segoe UI", 8, "bold"),
@@ -4979,14 +6261,14 @@ class WaveDesktopApp:
         ).pack(side="left")
 
         self.confidence_val_lbl = tk.Label(
-            self.footer_card, text="0.0%", font=("Segoe UI", 9, "bold"),
+            self.footer_card, text="0.0%", font=("Segoe UI", 8, "bold"),
             fg=self.SLATE_400, bg=self.BG_CARD
         )
         self.confidence_val_lbl.pack(side="left")
 
         self.fps_footer_lbl = tk.Label(
             self.footer_card,
-            text="CAMERA FPS: --   |   LATENCY: -- ms   |   ZOOM: LOCKED",
+            text="FPS: -- | LAT: -- ms | ZOOM: LOCKED",
             font=("Segoe UI", 8, "bold"),
             fg=self.SLATE_400, bg=self.BG_CARD
         )
@@ -5100,10 +6382,6 @@ class WaveDesktopApp:
             else:
                 self.spotlight_btn_frame.configure(bg=self.PILL_BG, highlightbackground=self.BORDER_LIGHT)
                 self.spotlight_btn_lbl.configure(text="🔦 Spot", fg=self.SLATE_700, bg=self.PILL_BG)
-        if hasattr(self, "spotlight_toggle"):
-            self.spotlight_toggle.configure(
-                image=self.assets["toggle_on"] if is_on else self.assets["toggle_off"]
-            )
 
     def _on_undo_ink_click(self):
         self.air_canvas.undo_last_stroke()
@@ -5118,12 +6396,16 @@ class WaveDesktopApp:
     def _sync_voice_btn_ui(self, is_listening):
         if not hasattr(self, "voice_btn_lbl"):
             return
+        is_dark = (self.config.get("theme", "light") == "dark")
         if is_listening:
-            self.voice_btn_frame.configure(bg="#FEE2E2", highlightbackground="#EF4444")
-            self.voice_btn_lbl.configure(text="⏹ Mic ON", fg="#DC2626", bg="#FEE2E2")
+            self.voice_btn_frame.configure(bg="#7F1D1D" if is_dark else "#FEE2E2", highlightbackground="#EF4444")
+            self.voice_btn_lbl.configure(text="⏹ Mic ON", fg="#FCA5A5" if is_dark else "#DC2626", bg="#7F1D1D" if is_dark else "#FEE2E2")
         else:
-            self.voice_btn_frame.configure(bg="#FEF9C3", highlightbackground="#FDE047")
-            self.voice_btn_lbl.configure(text="🎙️ Mic (✌️)", fg="#854D0E", bg="#FEF9C3")
+            idle_bg = "#3B2F08" if is_dark else "#FEF9C3"
+            idle_fg = "#FDE047" if is_dark else "#854D0E"
+            idle_bd = "#A16207" if is_dark else "#FDE047"
+            self.voice_btn_frame.configure(bg=idle_bg, highlightbackground=idle_bd)
+            self.voice_btn_lbl.configure(text="🎙️ Mic (✌️)", fg=idle_fg, bg=idle_bg)
 
     def _toggle_voice_note_action(self, show_window=False):
         started = self.voice_notes.toggle_continuous_listening(
@@ -5288,315 +6570,6 @@ class WaveDesktopApp:
         self.config["roi_bounds"] = list(IPCConfigManager.DEFAULT_ROI)
         self.ipc_config.save(self.config)
 
-    def _build_vertical_settings_view(self):
-        wrapper = tk.Frame(self.settings_view, bg=self.BG_MAIN)
-        wrapper.pack(fill="both", expand=True, padx=56, pady=12)
-
-        header_row = tk.Frame(wrapper, bg=self.BG_MAIN)
-        header_row.pack(fill="x", pady=(0, 8))
-
-        title_col = tk.Frame(header_row, bg=self.BG_MAIN)
-        title_col.pack(side="left", anchor="w")
-
-        tk.Label(
-            title_col, text="⚙  CAMERA-FIRST HARDWARE REPLACEMENT & MULTIMODAL SUITE", font=("Segoe UI", 8, "bold"),
-            fg=self.BLUE_PRIMARY, bg=self.BG_MAIN
-        ).pack(anchor="w")
-
-        tk.Label(
-            title_col, text="Settings & Gesture Key Mappings", font=("Segoe UI", 18, "bold"),
-            fg=self.SLATE_900, bg=self.BG_MAIN
-        ).pack(anchor="w")
-
-        right_actions = tk.Frame(header_row, bg=self.BG_MAIN)
-        right_actions.pack(side="right", anchor="s")
-
-        reset_btn = tk.Label(
-            right_actions, text="↺ Reset Defaults", font=("Segoe UI", 9, "bold"),
-            fg="#FFFFFF", bg=self.BLUE_PRIMARY, padx=14, pady=6, cursor="hand2"
-        )
-        reset_btn.pack(side="right", padx=(8, 0))
-        reset_btn.bind("<Button-1>", lambda e: self.reset_default_mappings())
-
-        export_btn = tk.Label(
-            right_actions, text="↓ Export JSON", font=("Segoe UI", 8, "bold"),
-            fg=self.SLATE_700, bg=self.BG_CARD, highlightthickness=1, highlightbackground=self.BORDER_LIGHT,
-            padx=12, pady=6, cursor="hand2"
-        )
-        export_btn.pack(side="right")
-        export_btn.bind("<Button-1>", lambda e: self.export_json_dialog())
-
-        video_card = tk.Frame(
-            wrapper, bg=self.BG_CARD, highlightthickness=1, highlightbackground=self.BORDER_LIGHT,
-            padx=22, pady=8
-        )
-        video_card.pack(fill="x", pady=(0, 10))
-
-        vc_head = tk.Frame(video_card, bg=self.BG_CARD)
-        vc_head.pack(fill="x", pady=(0, 4))
-        tk.Label(vc_head, text="VISION ENGINE, ZOOM LOCK & SPOTLIGHT CONTROLS", font=("Segoe UI", 9, "bold"), fg=self.BLUE_PRIMARY, bg=self.BG_CARD).pack(side="left")
-
-        self.live_lat_badge = tk.Label(vc_head, text="Pipeline Latency: -- ms", font=("Consolas", 8, "bold"), fg=self.GREEN_TEXT, bg=self.GREEN_BG, padx=8, pady=2)
-        self.live_lat_badge.pack(side="right")
-
-        v_row0 = tk.Frame(video_card, bg=self.BG_CARD)
-        v_row0.pack(fill="x", pady=2)
-        tk.Label(v_row0, text="Webcam Sensor Capture (Hardware Power)", font=("Segoe UI", 9, "bold"), fg=self.SLATE_900, bg=self.BG_CARD).pack(side="left")
-        self._create_info_badge(
-            v_row0,
-            "Webcam Sensor Capture",
-            "Physically turns your laptop webcam ON or OFF."
-        )
-        self.settings_cam_toggle = tk.Label(
-            v_row0,
-            image=self.assets["toggle_on"] if self.config.get("camera_enabled", True) else self.assets["toggle_off"],
-            bg=self.BG_CARD, cursor="hand2"
-        )
-        self.settings_cam_toggle.pack(side="right")
-        self.settings_cam_toggle.bind("<Button-1>", lambda e: self.toggle_camera())
-
-        v_row1 = tk.Frame(video_card, bg=self.BG_CARD)
-        tk.Label(
-            video_card, text="ENVIRONMENT & DETECTION CALIBRATION", 
-            font=("Segoe UI", 9, "bold"), fg=self.BLUE_PRIMARY, bg=self.BG_CARD
-        ).pack(anchor="w", pady=(10, 6))
-
-        # 1. Lighting Sensitivity Slider
-        self.light_row = tk.Frame(video_card, bg=self.BG_CARD)
-        self.light_row.pack(fill="x", pady=2)
-        tk.Label(self.light_row, text="Lighting Sensitivity (Brightness Boost)", font=("Segoe UI", 9, "bold"), fg=self.SLATE_900, bg=self.BG_CARD).pack(side="left")
-        
-        self.light_val_lbl = tk.Label(self.light_row, text=f"{int(self.config.get('lighting_sensitivity', 0.5)*100)}%", font=("Segoe UI", 9, "bold"), fg=self.BLUE_PRIMARY, bg=self.BG_CARD)
-        self.light_val_lbl.pack(side="right")
-        
-        self.light_slider = tk.Scale(
-            video_card, from_=0.0, to=1.0, resolution=0.05, orient="horizontal",
-            showvalue=False, bg=self.BG_CARD, highlightthickness=0, 
-            troughcolor=self.PILL_BG, fg=self.BLUE_PRIMARY,
-            command=self._on_lighting_slider_change
-        )
-        self.light_slider.set(float(self.config.get("lighting_sensitivity", 0.50)))
-        self.light_slider.pack(fill="x", pady=(0, 8))
-
-        # 2. Confidence Threshold Slider
-        self.conf_row = tk.Frame(video_card, bg=self.BG_CARD)
-        self.conf_row.pack(fill="x", pady=2)
-        tk.Label(self.conf_row, text="Minimum Detection Confidence", font=("Segoe UI", 9, "bold"), fg=self.SLATE_900, bg=self.BG_CARD).pack(side="left")
-        
-        self.conf_val_lbl = tk.Label(self.conf_row, text=f"{self.config.get('min_detection_confidence', 0.65):.2f}", font=("Segoe UI", 9, "bold"), fg=self.BLUE_PRIMARY, bg=self.BG_CARD)
-        self.conf_val_lbl.pack(side="right")
-        
-        self.conf_slider = tk.Scale(
-            video_card, from_=0.40, to=0.95, resolution=0.05, orient="horizontal",
-            showvalue=False, bg=self.BG_CARD, highlightthickness=0, 
-            troughcolor=self.PILL_BG, fg=self.BLUE_PRIMARY,
-            command=self._on_confidence_slider_change
-        )
-        self.conf_slider.set(float(self.config.get("min_detection_confidence", 0.65)))
-        self.conf_slider.pack(fill="x", pady=(0, 8))
-
-        # 3. Auto-Lighting Toggle
-        v_row_auto = tk.Frame(video_card, bg=self.BG_CARD)
-        v_row_auto.pack(fill="x", pady=2)
-        tk.Label(v_row_auto, text="Enable Auto-Lighting Adaptive Exposure", font=("Segoe UI", 9, "bold"), fg=self.SLATE_900, bg=self.BG_CARD).pack(side="left")
-        self.auto_light_toggle = tk.Label(
-            v_row_auto,
-            image=self.assets["toggle_on"] if self.config.get("enable_auto_lighting_optional", False) else self.assets["toggle_off"],
-            bg=self.BG_CARD, cursor="hand2"
-        )
-        self.auto_light_toggle.pack(side="right")
-        self.auto_light_toggle.bind("<Button-1>", lambda e: self._toggle_boolean_setting("enable_auto_lighting_optional", self.auto_light_toggle))
-
-        # 4. CLAHE Low-Light Toggle
-        v_row_clahe = tk.Frame(video_card, bg=self.BG_CARD)
-        v_row_clahe.pack(fill="x", pady=2)
-        tk.Label(v_row_clahe, text="Low-Light Contrast Boost (CLAHE)", font=("Segoe UI", 9, "bold"), fg=self.SLATE_900, bg=self.BG_CARD).pack(side="left")
-        self.clahe_toggle = tk.Label(
-            v_row_clahe,
-            image=self.assets["toggle_on"] if self.config.get("low_light_clahe", False) else self.assets["toggle_off"],
-            bg=self.BG_CARD, cursor="hand2"
-        )
-        self.clahe_toggle.pack(side="right")
-        self.clahe_toggle.bind("<Button-1>", lambda e: self._toggle_boolean_setting("low_light_clahe", self.clahe_toggle))
-
-        # 5. Accessibility Tremor Filter Toggle
-        v_row_tremor = tk.Frame(video_card, bg=self.BG_CARD)
-        v_row_tremor.pack(fill="x", pady=2)
-        tk.Label(v_row_tremor, text="♿ Accessibility: Tremor Stabilization", font=("Segoe UI", 9, "bold"), fg=self.SLATE_900, bg=self.BG_CARD).pack(side="left")
-        self.tremor_toggle = tk.Label(
-            v_row_tremor,
-            image=self.assets["toggle_on"] if self.config.get("accessibility_tremor_filter", False) else self.assets["toggle_off"],
-            bg=self.BG_CARD, cursor="hand2"
-        )
-        self.tremor_toggle.pack(side="right")
-        self.tremor_toggle.bind("<Button-1>", lambda e: self._toggle_boolean_setting("accessibility_tremor_filter", self.tremor_toggle))
-
-        # 6. ROI Controls (Replacing Lester's Old ROI Row)
-        v_row_roi = tk.Frame(video_card, bg=self.BG_CARD)
-        v_row_roi.pack(fill="x", pady=2)
-        tk.Label(v_row_roi, text="Presenter Region of Interest (ROI) Focus Zone", font=("Segoe UI", 9, "bold"), fg=self.SLATE_900, bg=self.BG_CARD).pack(side="left")
-        
-        self.roi_toggle = tk.Label(
-            v_row_roi,
-            image=self.assets["toggle_on"] if self.config.get("enable_roi_optional", False) else self.assets["toggle_off"],
-            bg=self.BG_CARD, cursor="hand2"
-        )
-        self.roi_toggle.pack(side="right")
-        self.roi_toggle.bind("<Button-1>", lambda e: self._toggle_boolean_setting("enable_roi_optional", self.roi_toggle))
-
-        reset_roi_btn = tk.Label(
-            v_row_roi, text="↺ Reset ROI Box", font=("Segoe UI", 8, "bold"),
-            fg=self.SLATE_700, bg=self.PILL_BG, highlightthickness=1, highlightbackground=self.BORDER_LIGHT,
-            padx=10, pady=2, cursor="hand2"
-        )
-        reset_roi_btn.pack(side="right", padx=(0, 12))
-        reset_roi_btn.bind("<Button-1>", lambda e: self.reset_roi_bounds())
-
-        self.clahe_toggle.bind("<Button-1>", lambda e: self._toggle_boolean_setting("low_light_clahe", self.clahe_toggle))
-
-        col_header = tk.Frame(wrapper, bg=self.BG_MAIN)
-        col_header.pack(fill="x", padx=12, pady=(2, 4))
-        tk.Label(col_header, text="GESTURE KEYBINDINGS & ACTIVE STATES", font=("Segoe UI", 8, "bold"), fg=self.SLATE_400, bg=self.BG_MAIN).pack(side="left")
-        tk.Label(col_header, text="STATE", font=("Segoe UI", 8, "bold"), fg=self.SLATE_400, bg=self.BG_MAIN).pack(side="right", padx=(0, 8))
-        tk.Label(col_header, text="EMULATED SHORTCUT", font=("Segoe UI", 8, "bold"), fg=self.SLATE_400, bg=self.BG_MAIN).pack(side="right", padx=(0, 110))
-
-        self.rows_container = tk.Frame(wrapper, bg=self.BG_MAIN)
-        self.rows_container.pack(fill="both", expand=True)
-
-        self.row_widgets = {}
-        ordered_gestures = ["Right Swipe", "Left Swipe", "Open Palm", "Pinch In / Out", "Index Finger Point"]
-
-        for gesture in ordered_gestures:
-            row_card = tk.Frame(
-                self.rows_container, bg=self.BG_CARD, highlightthickness=1, highlightbackground=self.BORDER_LIGHT,
-                padx=16, pady=6
-            )
-            row_card.pack(fill="x", pady=(0, 6))
-
-            tk.Label(row_card, image=self.assets["icons"][gesture], bg=self.BG_CARD).pack(side="left", padx=(0, 14))
-
-            title_sub_col = tk.Frame(row_card, bg=self.BG_CARD)
-            title_sub_col.pack(side="left")
-            tk.Label(title_sub_col, text=gesture, font=("Segoe UI", 10, "bold"), fg=self.SLATE_900, bg=self.BG_CARD).pack(anchor="w")
-
-            _, default_pill, _ = self.DESCRIPTIONS.get(gesture, ("Action", "Key", "Key"))
-            mapped_val = self.config.get("gesture_mappings", {}).get(gesture, default_pill)
-            dyn_desc = self._get_dynamic_row_description(gesture, mapped_val)
-            desc_lbl = tk.Label(title_sub_col, text=dyn_desc, font=("Segoe UI", 8), fg=self.SLATE_500, bg=self.BG_CARD)
-            desc_lbl.pack(anchor="w")
-
-            is_enabled = self.config.get("gesture_states", {}).get(gesture, True)
-            toggle_lbl = tk.Label(
-                row_card,
-                image=self.assets["toggle_on"] if is_enabled else self.assets["toggle_off"],
-                bg=self.BG_CARD, cursor="hand2"
-            )
-            toggle_lbl.pack(side="right", padx=(12, 0))
-            toggle_lbl.bind("<Button-1>", lambda e, g=gesture: self.toggle_gesture_row(g))
-
-            rebind_btn = tk.Label(
-                row_card, text="REBIND", font=("Segoe UI", 8, "bold"),
-                fg=self.SLATE_700, bg=self.BG_CARD, highlightthickness=1, highlightbackground=self.BORDER_LIGHT,
-                padx=10, pady=4, cursor="hand2"
-            )
-            rebind_btn.pack(side="right", padx=(14, 4))
-            rebind_btn.bind("<Button-1>", lambda e, g=gesture: self.start_rebind(g))
-
-            display_pill = self._format_keycode_badge(gesture, mapped_val)
-            key_badge = tk.Label(
-                row_card, text=display_pill, font=("Segoe UI", 9, "bold"),
-                fg=self.BLUE_PRIMARY, bg=self.BLUE_LIGHT_BG, padx=12, pady=4
-            )
-            key_badge.pack(side="right")
-
-            self.row_widgets[gesture] = {
-                "badge": key_badge,
-                "rebind": rebind_btn,
-                "toggle": toggle_lbl,
-                "desc": desc_lbl
-            }
-
-    def _on_settings_spotlight_toggle(self):
-        self.toggle_spotlight_on_drawn_ink()
-        self.spotlight_toggle.configure(
-            image=self.assets["toggle_on"] if self.config.get("spotlight_enabled", False) else self.assets["toggle_off"]
-        )
-
-    @classmethod
-    def _get_dynamic_action_summary(cls, gesture_name, mapped_val):
-        low = str(mapped_val).lower()
-        if "right" in low:
-            return "Next Slide (Right Arrow)"
-        elif "left" in low:
-            return "Previous Slide (Left Arrow)"
-        elif "engine" in low or "toggle" in low or "pause" in low:
-            return "Pause / Resume Engine"
-        elif "draw" in low:
-            return "Air-Draw Screen Annotation"
-        elif "ctrl" in low:
-            return "Zoom Slide"
-        elif "key l" in low or low == "l":
-            return "Laser Pointer / Air-Draw (Key L)"
-        elif "key " in low:
-            ch = low.replace("key ", "").strip().upper()
-            return f"Custom Shortcut (Key {ch})"
-        return f"Custom Shortcut ({mapped_val})"
-
-    @classmethod
-    def _get_dynamic_row_description(cls, gesture_name, mapped_val):
-        if gesture_name == "Open Palm":
-            return "Pause Engine & Wipe+Save Ink — Hold Open Palm (1.2s) to toggle recognition"
-        if gesture_name == "Pinch In / Out":
-            return "Zoom Slide — Unlock first (4-finger hold / button / 'Unlock zoom'), then Pinch or say 'Zoom 200'"
-
-        low = str(mapped_val).lower()
-        if gesture_name in ("Right Swipe", "Left Swipe"):
-            if "right" in low:
-                return "Next Slide — Fires Right Arrow once per swipe (auto-scaled for 5m-10m+ range)"
-            elif "left" in low:
-                return "Previous Slide — Fires Left Arrow once per swipe (auto-scaled for 5m-10m+ range)"
-            else:
-                return f"Custom Action ({mapped_val}) — Fires once per swipe (return hand to center to re-arm)"
-
-        if "draw" in low or "key l" in low or low == "l":
-            return "Air-Draw & Laser — Hold pointer finger up (0.25s) to draw; fold/hide finger to stop"
-        elif "right" in low:
-            return "Next Slide — Triggers Right Arrow shortcut"
-        elif "left" in low:
-            return "Previous Slide — Triggers Left Arrow shortcut"
-        return f"Air-Draw + Custom Shortcut — Draws on screen & emulates '{mapped_val}'"
-
-    def _draw_roi_overlay(self, img, card_w, card_h, inside_roi=True):
-        roi_bounds = self.config.get("roi_bounds", [0.16, 0.10, 0.84, 0.90])
-        x0 = int(roi_bounds[0] * card_w)
-        y0 = int(roi_bounds[1] * card_h)
-        x1 = int(roi_bounds[2] * card_w)
-        y1 = int(roi_bounds[3] * card_h)
-
-        is_dragging = (self.roi_drag_mode is not None)
-        color = (255, 200, 0) if is_dragging else ((236, 109, 19) if inside_roi else (0, 165, 255))
-        cv2.rectangle(img, (x0, y0), (x1, y1), color, 2 if is_dragging else 1, cv2.LINE_AA)
-
-        clen = 22
-        thick = 3
-        handle_r = 5
-        for cx, cy, dx, dy in [
-            (x0, y0, clen, clen),
-            (x1, y0, -clen, clen),
-            (x0, y1, clen, -clen),
-            (x1, y1, -clen, -clen)
-        ]:
-            cv2.line(img, (cx, cy), (cx + dx, cy), color, thick, cv2.LINE_AA)
-            cv2.line(img, (cx, cy), (cx, cy + dy), color, thick, cv2.LINE_AA)
-            cv2.rectangle(img, (cx - handle_r, cy - handle_r), (cx + handle_r, cy + handle_r), (255, 255, 255), -1)
-            cv2.rectangle(img, (cx - handle_r, cy - handle_r), (cx + handle_r, cy + handle_r), color, 2)
-
-        tag = "ACTIVE ROI ZONE" if inside_roi else "ROI LOCKED: IGNORING BACKGROUND"
-        cv2.putText(
-            img, tag, (max(x0 + 6, 12), max(y0 - 10, 20)),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.50, color, 2, cv2.LINE_AA
-        )
-
     def _reset_all_gesture_holds(self):
         self.zoom_controller.reset_active_session()
         self.vision_engine.reset_tracking()
@@ -5644,8 +6617,9 @@ class WaveDesktopApp:
             self.cam_btn_icon.configure(fg=self.GREEN_TEXT)
             self.confidence_val_lbl.configure(text="0.0%", fg=self.SLATE_400)
             self.recognized_badge.configure(text=" STANDBY ", fg=self.SLATE_500, bg=self.PILL_BG)
-            self.fps_footer_lbl.configure(text="CAMERA: OFF   |   LATENCY: 0.0 ms   |   ZOOM: LOCKED")
-            self.live_lat_badge.configure(text="Camera Off (0.0 ms)")
+            self.fps_footer_lbl.configure(text="FPS: 0.0 | LAT: 0.0 ms | ZOOM: LOCKED")
+            if hasattr(self, "live_lat_badge"):
+                self.live_lat_badge.configure(text="Camera Off (0.0 ms)")
 
     def _render_camera_off_placeholder(self):
         card_w = max(self.video_card.winfo_width(), 860)
@@ -5665,14 +6639,16 @@ class WaveDesktopApp:
     def _set_model_complexity(self, comp):
         self.config["model_complexity"] = int(comp)
         self.ipc_config.save(self.config)
-        self.btn_comp_lite.configure(
-            bg=self.BLUE_PRIMARY if comp == 0 else self.PILL_BG,
-            fg="#FFFFFF" if comp == 0 else self.SLATE_700
-        )
-        self.btn_comp_full.configure(
-            bg=self.BLUE_PRIMARY if comp == 1 else self.PILL_BG,
-            fg="#FFFFFF" if comp == 1 else self.SLATE_700
-        )
+        if hasattr(self, "btn_comp_lite"):
+            self.btn_comp_lite.configure(
+                bg=self.BLUE_PRIMARY if comp == 0 else self.PILL_BG,
+                fg="#FFFFFF" if comp == 0 else self.SLATE_700
+            )
+        if hasattr(self, "btn_comp_full"):
+            self.btn_comp_full.configure(
+                bg=self.BLUE_PRIMARY if comp == 1 else self.PILL_BG,
+                fg="#FFFFFF" if comp == 1 else self.SLATE_700
+            )
 
     def _toggle_boolean_setting(self, key, label_widget):
         new_val = not self.config.get(key, True)
@@ -5703,7 +6679,7 @@ class WaveDesktopApp:
         self.root.bind("<Key>", self._on_any_key)
 
     def _on_tab_key(self, event):
-        order = ("live", "calibration", "settings")
+        order = ("live", "settings")
         curr = self.config.get("active_tab", "live")
         next_tab = order[(order.index(curr) + 1) % len(order)] if curr in order else "live"
         self.switch_tab(next_tab)
@@ -6438,9 +7414,10 @@ class WaveDesktopApp:
                 zoom_footer_str = self.zoom_controller.state if self.zoom_controller.unlocked else "LOCKED"
                 self.cam_txt.configure(text=f"CAM ACTIVE ({measured_cam_fps:.1f} FPS)")
                 self.fps_footer_lbl.configure(
-                    text=f"CAMERA FPS: {measured_cam_fps:.1f} FPS   |   LATENCY: {mean_lat:.1f} ms   |   ROI: {roi_status_str}   |   ZOOM: {zoom_footer_str}"
+                    text=f"FPS: {measured_cam_fps:.1f} | LAT: {mean_lat:.1f} ms | ROI: {roi_status_str} | ZOOM: {zoom_footer_str}"
                 )
-                self.live_lat_badge.configure(text=f"Pipeline Latency: {mean_lat:.1f} ms")
+                if hasattr(self, "live_lat_badge"):
+                    self.live_lat_badge.configure(text=f"Pipeline Latency: {mean_lat:.1f} ms")
 
                 if is_live_tab and display_frame is not None:
                     if not recognition_on and self.palm_hold_start == 0.0:
@@ -6470,6 +7447,7 @@ class WaveDesktopApp:
 
     def on_close(self):
         try:
+            self._stop_manual_animation_loop()
             self.spotlight_overlay.set_enabled(False)
             self.voice_notes.stop_continuous_listening()
             self.async_tracker.close()

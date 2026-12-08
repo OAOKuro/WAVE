@@ -17,3 +17,19 @@ models/
 __pycache__/
 *.pyc
 .vscode/
+
+# PyInstaller build outputs & generated spec files
+build/
+dist/
+*.spec
+
+# Python & virtual environment noise (if not already ignored)
+__pycache__/
+*.py[cod]
+*.egg-info/
+venv/
+.venv/
+
+# Runtime logs & generated session captures (optional—keep if you don't want them committed)
+results/
+config.json
